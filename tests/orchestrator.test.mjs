@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import { runMission } from "../orchestrator.mjs";
 import { handle, AntiReplayDO } from "../cloudflare/worker.js";
-import { GATEWAY_URL, configDigest, requestDigest, signEd25519 } from "../authority.mjs";
+import { GATEWAY_URL, configDigest, planDigest, requestDigest, signEd25519 } from "../authority.mjs";
 import { validateConfig } from "../hosted-http-gate.canonical.mjs";
 import { mockNamespace } from "./helpers.mjs";
 
@@ -31,6 +31,8 @@ async function keypair() {
 }
 const intentionAuth = await keypair();
 const receiptAuth = await keypair();
+const callerAuth = await keypair();
+const reconcileAuth = await keypair();
 
 // Sequencia canonica de acoes (metodo/path/identidade) do runGate.
 const head = (table, params) => `/rest/v1/${table}?${new URLSearchParams(params)}`;
@@ -72,7 +74,10 @@ async function issueIntentions({ mission = "missao-1", authorization = "auth-1",
     const payload = { v: 1, authorization_id: authorization, mission_id: mission, action,
       identity, method, path,
       request_digest: await requestDigest({ method, path, identity, action, bodyText: body }),
-      config_digest: cfgDigest, revision_sha: revision, aud: GATEWAY_URL,
+      config_digest: cfgDigest,
+      plan_digest: await planDigest({ authorization_id: authorization, mission_id: mission,
+        config_digest: cfgDigest, revision_sha: revision, actions: ACTIONS.map((a) => a[0]) }),
+      revision_sha: revision, aud: GATEWAY_URL,
       jti: `jti-${++jtiSeq}`, iat: agora, exp: agora + expOffset };
     out.push({ payload, signature: await signEd25519(signer, payload) });
   }
@@ -133,16 +138,22 @@ function makeUpstream({ crossCount = 0, failLoginNetwork = false } = {}) {
     return Response.json({}, { status: 404 });
   } };
 }
-function makeGateway(upstream, backing = new Map()) {
+function makeGateway(upstream, backing = { claims: new Map(), authorizations: new Map() }) {
   const gwEnv = { INTENTION_PUBLIC_KEY_JWK: intentionAuth.pub,
     RECEIPT_SIGNING_KEY_JWK: receiptAuth.priv, CC524_REVISION_SHA: SHA,
-    CC524_USER_A_ID: A.userId, CC524_USER_B_ID: B.userId,
-    ANTI_REPLAY: mockNamespace(AntiReplayDO, backing) };
+    CC524_TRUSTED_CONFIG_DIGEST: cfgDigest, CC524_PUBLISHABLE_KEY: env.KCHAT_NEXT_HML_PUBLISHABLE_KEY,
+    CALLER_PUBLIC_KEY_JWK: callerAuth.pub, CC524_CALLER_ID: "custodian-caller-1",
+    CC524_SANDBOX_ID: "sbx-teste", CC524_EXEC_ID: "exec-teste",
+    CC524_USER_A_ID: A.userId, CC524_USER_B_ID: B.userId };
+  gwEnv.ANTI_REPLAY = mockNamespace(AntiReplayDO, backing,
+    { RECONCILE_PUBLIC_KEY_JWK: reconcileAuth.pub });
   return { backing, gwEnv,
     fetch: (url, init) => handle(new Request(url, init), gwEnv, upstream.fetch) };
 }
 const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
-  env: { ...env, ...extraEnv }, intentions, receiptPublicKeyJwk: receiptAuth.pub, gatewayFetch });
+  env: { ...env, ...extraEnv }, intentions, receiptPublicKeyJwk: receiptAuth.pub,
+  intentionPublicKeyJwk: intentionAuth.pub, callerId: "custodian-caller-1",
+  callerSigningKeyJwk: callerAuth.priv, gatewayFetch });
 
 // 1. Equivalencia completa A/B distinto via runGate canonico + gateway + recibos.
 {
@@ -150,10 +161,10 @@ const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
   const out = await run(await issueIntentions(), gw.fetch);
   assert.ok(out.records.some((r) => r.case === "HOSTED_GATE_OBSERVATIONS"));
   assert.equal(out.receipts.length, 19);
-  assert.ok(out.receipts.every((r) => r.classification !== "EFFECT_UNCERTAIN"));
+  assert.ok(out.receipts.every((r) => r.receipt.classification !== "EFFECT_UNCERTAIN" && r.signature && r.envelope_b64));
   assert.deepEqual(out.unused_intentions.sort(), ["A_CLEANUP_LOGOUT", "B_CLEANUP_LOGOUT"]);
-  const refresh = out.receipts.find((r) => r.action === "A_REFRESH_AFTER_LOCAL_LOGOUT");
-  assert.equal(refresh.classification, "HTTP_NEGATIVE_OBSERVED"); // negativa HTTP != incerto
+  const refresh = out.receipts.find((r) => r.receipt.action === "A_REFRESH_AFTER_LOCAL_LOGOUT").receipt;
+  assert.equal(refresh.classification, "HTTP_NEGATIVE_OBSERVED");
   assert.equal(refresh.status, 400);
   console.log("equivalencia completa OK", out.records.length, "registros");
 }
@@ -199,15 +210,20 @@ const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
   const upstream = makeUpstream({ failLoginNetwork: true }); const gw = makeGateway(upstream);
   await assert.rejects(run(await issueIntentions({ mission: "m-incerto" }), gw.fetch),
     /EFFECT_UNCERTAIN_A_PASSWORD_LOGIN|LOGIN_RECONCILIATION/);
-  const row = [...gw.backing.values()].find((r) => r.mission_id === "m-incerto");
+  const row = [...gw.backing.claims.values()].find((r) => r.mission_id === "m-incerto");
+  assert.ok(row.receipt_envelope && row.receipt_signature); // envelope persistido no DO
   assert.equal(row.state, "uncertain");
   const stub = gw.gwEnv.ANTI_REPLAY.get("x");
   const semCorr = await stub.fetch("https://anti-replay.internal/reconcile", { method: "POST",
     body: JSON.stringify({ authorization_id: "auth-1", mission_id: "m-incerto", action: "A_PASSWORD_LOGIN" }) });
   assert.equal(semCorr.status, 400);
+  const ev = { authorization_id: "auth-1", mission_id: "m-incerto", action: "A_PASSWORD_LOGIN",
+    provider_correlation: "provider-log-123", observed_state: "session_not_created",
+    ts: Math.floor(Date.now() / 1000) };
   const comCorr = await stub.fetch("https://anti-replay.internal/reconcile", { method: "POST",
     body: JSON.stringify({ authorization_id: "auth-1", mission_id: "m-incerto",
-      action: "A_PASSWORD_LOGIN", provider_correlation: "provider-log-123" }) });
+      action: "A_PASSWORD_LOGIN", evidence_signed: ev,
+      evidence_signature: await signEd25519(reconcileAuth.priv, ev) }) });
   assert.equal(comCorr.status, 200);
   assert.equal(row.state, "reconciled");
   // mesmo reconciliado, retry da missao continua bloqueado (sem retry cego)
@@ -230,5 +246,15 @@ const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
     { CC524_EXECUTOR_DOMAIN: "render" }), /CUSTODIAN_DOMAIN_REQUIRED/);
   await assert.rejects(run([], gw.fetch), /INTENTIONS_REQUIRED/);
   console.log("dominio custodiante OK");
+}
+// 8. Falha parcial exporta recibos completos assinados ja emitidos.
+{
+  const gw = makeGateway(makeUpstream({ crossCount: 1 }));
+  let erro = null;
+  try { await run(await issueIntentions({ mission: "m-parcial" }), gw.fetch); } catch (e) { erro = e; }
+  assert.ok(erro && Array.isArray(erro.receipts) && erro.receipts.length > 0);
+  assert.ok(erro.receipts.every((r) => r.receipt && r.signature && r.envelope_b64));
+  assert.ok([...gw.backing.claims.values()].every((r) => !r.receipt_envelope || r.receipt_signature));
+  console.log("recibos parciais em falha OK", erro.receipts.length);
 }
 console.log("orchestrator: regressoes OK");
