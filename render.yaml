@@ -1,14 +1,14 @@
 services:
   - type: web
     name: agencia-hml-524-executor
-    env: python
+    env: node
     plan: free
     buildCommand: "true"
-    startCommand: "python executor.py"
+    startCommand: "node server.mjs"
     healthCheckPath: /health
     envVars:
-      - key: AGENCIA_MODO
-        value: sintetico
+      # Sem dominio custodiante configurado, /run-mission falha fechado.
       # Segredos/refs somente via dashboard do administrador, nunca no repo:
-      # AGENCIA_GATEWAY_URL, AGENCIA_INTENTION_HMAC_KEY, AGENCIA_RECEIPT_HMAC_KEY,
-      # refs A/B e gates AGENCIA_GATE_VKB/CYBER/CUSTODIA (ausentes = live bloqueado)
+      # RECEIPT_PUBLIC_KEY_JWK e env canonico CC524_* do dominio custodiante.
+      - key: CC524_EXECUTOR_DOMAIN
+        value: render-nao-custodiante

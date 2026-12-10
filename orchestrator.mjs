@@ -1,0 +1,159 @@
+// Orquestrador custodiante #524: reutiliza DIRETAMENTE runGate/validateConfig do
+// runner canonico pinado (hosted-http-gate.canonical.mjs, blob 93bc6104, commit
+// 0f6a37dc) com adaptador fechado minimo. Nao reconstroi o gate.
+// Intencoes sao emitidas por autoridade externa separada e entregues prontas;
+// este processo nao assina intencao, nao gera JTI e nao emite recibo proprio.
+import { BASE, runGate, validateConfig } from "./hosted-http-gate.canonical.mjs";
+import { GATEWAY_URL, canonicalJson, configDigest, requestDigest, sha256Hex,
+  validateIntentionSchema, validateReceiptSchema, verifyEd25519 } from "./authority.mjs";
+
+export { BASE, validateConfig };
+
+// Deriva a acao canonica da requisicao (estado minimo do adaptador).
+function makeActionDeriver(cfg) {
+  const byUserId = new Map(cfg.users.map((u) => [u.userId, u.label]));
+  const byOrg = new Map(cfg.users.map((u) => [u.org, u.label]));
+  const tokenLabel = new Map(); const refreshLabel = new Map();
+  const flags = { aLoggedOut: false, aRefreshed: false, loggedOut: new Set() };
+  return {
+    learn(label, data) {
+      if (data?.access_token) tokenLabel.set(data.access_token, label);
+      if (data?.refresh_token) refreshLabel.set(data.refresh_token, label);
+    },
+    derive(url, init) {
+      const method = init.method || "GET";
+      const path = url.pathname + url.search;
+      const bearer = (init.headers?.authorization || "").replace(/^Bearer /, "");
+      const labelFromToken = tokenLabel.get(bearer);
+      if (path === "/auth/v1/token?grant_type=password") {
+        const email = JSON.parse(init.body).email;
+        const u = cfg.users.find((x) => x.email === email);
+        if (!u) throw Error("FIXTURE_EMAIL_DENIED");
+        return { action: `${u.label}_PASSWORD_LOGIN`, identity: u.label };
+      }
+      if (path === "/auth/v1/token?grant_type=refresh_token") {
+        const label = refreshLabel.get(JSON.parse(init.body).refresh_token);
+        if (!label) throw Error("REFRESH_TOKEN_UNKNOWN");
+        flags.aRefreshed = true;
+        return { action: `${label}_REFRESH_AFTER_LOCAL_LOGOUT`, identity: label };
+      }
+      if (path === "/auth/v1/user") {
+        if (!labelFromToken) throw Error("TOKEN_UNKNOWN");
+        return { action: `${labelFromToken}_AUTH_USER`, identity: labelFromToken };
+      }
+      if (path === "/auth/v1/logout?scope=local") {
+        if (!labelFromToken) throw Error("TOKEN_UNKNOWN");
+        const cleanup = flags.loggedOut.has(labelFromToken)
+          || (labelFromToken === "A" && flags.aLoggedOut && flags.aRefreshed);
+        if (labelFromToken === "A" && !flags.aLoggedOut) flags.aLoggedOut = true;
+        flags.loggedOut.add(labelFromToken);
+        return { action: cleanup ? `${labelFromToken}_CLEANUP_LOGOUT` : `${labelFromToken}_LOCAL_LOGOUT`,
+          identity: labelFromToken };
+      }
+      if (url.pathname === "/rest/v1/organization_members") {
+        const uid = (url.searchParams.get("user_id") || "").replace(/^eq\./, "");
+        const label = byUserId.get(uid);
+        if (!label || label !== labelFromToken) throw Error("MEMBERSHIP_IDENTITY_DENIED");
+        return { action: `${label}_${url.searchParams.has("organization_id") ? "EXPECTED" : "ACTIVE"}_MEMBERSHIP`,
+          identity: label };
+      }
+      if (url.pathname === "/rest/v1/channel_connections") {
+        if (!labelFromToken) throw Error("TOKEN_UNKNOWN");
+        const org = (url.searchParams.get("organization_id") || "").replace(/^eq\./, "");
+        const orgLabel = byOrg.get(org);
+        if (!orgLabel) throw Error("ORG_UNKNOWN");
+        if (url.searchParams.get("select") === "token_secret_ref")
+          return { action: `${labelFromToken}_RESTRICTED_COLUMN`, identity: labelFromToken };
+        if (orgLabel !== labelFromToken)
+          return { action: `${labelFromToken}_CROSS_${orgLabel}`, identity: labelFromToken };
+        if (labelFromToken === "A" && flags.aLoggedOut)
+          return { action: "A_ACCESS_AFTER_LOCAL_LOGOUT", identity: "A" };
+        if (labelFromToken === "B" && flags.aRefreshed)
+          return { action: "B_DISPOSABLE_UNAFFECTED", identity: "B" };
+        return { action: `${labelFromToken}_OWN_WITNESS`, identity: labelFromToken };
+      }
+      throw Error("PATH_DENIED");
+    },
+  };
+}
+
+export async function runMission({ env, intentions, receiptPublicKeyJwk,
+    gatewayFetch = fetch, emit = () => {}, clock = () => Date.now() }) {
+  const cfg = validateConfig(env); // canonico: fixtures exatos, SHA, aprovacoes
+  if (env.CC524_EXECUTOR_DOMAIN !== "custodian") throw Error("CUSTODIAN_DOMAIN_REQUIRED");
+  if (!receiptPublicKeyJwk) throw Error("RECEIPT_AUTHORITY_REQUIRED");
+  if (!Array.isArray(intentions) || intentions.length === 0) throw Error("INTENTIONS_REQUIRED");
+  const cfgDigest = await configDigest(cfg);
+  const byAction = new Map();
+  let missionId = null, authorizationId = null;
+  for (const item of intentions) {
+    const p = item?.payload;
+    const erro = validateIntentionSchema(p, Math.floor(clock() / 1000));
+    if (erro) throw Error(`INTENTION_${erro.toUpperCase()}`);
+    if (p.revision_sha !== cfg.reviewedSha) throw Error("INTENTION_REVISION_DENIED");
+    if (p.config_digest !== cfgDigest) throw Error("INTENTION_CONFIG_DENIED");
+    if (missionId === null) { missionId = p.mission_id; authorizationId = p.authorization_id; }
+    if (p.mission_id !== missionId || p.authorization_id !== authorizationId)
+      throw Error("INTENTION_MISSION_MIXED");
+    if (byAction.has(p.action)) throw Error("INTENTION_ACTION_DUPLICATED");
+    byAction.set(p.action, item);
+  }
+  const deriver = makeActionDeriver(cfg);
+  const receipts = [];
+  const transport = async (urlString, init = {}) => {
+    const url = new URL(urlString);
+    if (url.origin !== BASE) throw Error("TRANSPORT_HOST_DENIED");
+    if (!(url.pathname.startsWith("/auth/v1/") || url.pathname.startsWith("/rest/v1/")))
+      throw Error("TRANSPORT_PATH_DENIED");
+    const { action, identity } = deriver.derive(url, init);
+    const item = byAction.get(action);
+    if (!item) throw Error(`INTENTION_MISSING_${action}`);
+    byAction.delete(action); // uso unico local; autoridade duravel e o DO do gateway
+    const p = item.payload;
+    const path = url.pathname + url.search;
+    if (p.identity !== identity || p.method !== (init.method || "GET") || p.path !== path)
+      throw Error(`INTENTION_DIVERGENT_${action}`);
+    const digest = await requestDigest({ method: p.method, path, identity, action,
+      bodyText: typeof init.body === "string" ? init.body : "" });
+    if (digest !== p.request_digest) throw Error(`INTENTION_DIGEST_DENIED_${action}`);
+    const headers = { ...(init.headers || {}),
+      "x-agencia-intention": Buffer.from(JSON.stringify(p)).toString("base64url"),
+      "x-agencia-signature": item.signature };
+    const resp = await gatewayFetch(`${GATEWAY_URL}${path}`, {
+      method: init.method || "GET", headers, body: init.body, redirect: "manual" });
+    const bodyBuf = init.method === "HEAD" ? new ArrayBuffer(0) : await resp.arrayBuffer();
+    // Recibo obrigatorio e verificavel; ausencia/invalidade = falha (efeito incerto).
+    const receiptB64 = resp.headers.get("x-agencia-receipt");
+    const receiptSig = resp.headers.get("x-agencia-receipt-signature");
+    if (!receiptB64 || !receiptSig) throw Error(`RECEIPT_MISSING_${action}`);
+    let receipt;
+    try { receipt = JSON.parse(Buffer.from(receiptB64, "base64url").toString("utf8")); }
+    catch { throw Error(`RECEIPT_INVALID_${action}`); }
+    if (validateReceiptSchema(receipt)) throw Error(`RECEIPT_INVALID_${action}`);
+    if (!(await verifyEd25519(receiptPublicKeyJwk, receipt, receiptSig)))
+      throw Error(`RECEIPT_SIGNATURE_INVALID_${action}`);
+    const cr = /^(?:\d+-\d+|\*)\/(\d+)$/.exec(resp.headers.get("content-range") || "");
+    const expected = { authorization_id: authorizationId, mission_id: missionId, action,
+      identity, jti: p.jti, revision_sha: cfg.reviewedSha, method: p.method, path,
+      intention_digest: await sha256Hex(canonicalJson(p)),
+      body_sha256: await sha256Hex(bodyBuf) };
+    for (const [k, val] of Object.entries(expected))
+      if (receipt[k] !== val) throw Error(`RECEIPT_BINDING_INVALID_${action}_${k}`);
+    if (receipt.classification === "EFFECT_UNCERTAIN") {
+      receipts.push(receipt);
+      throw Error(`EFFECT_UNCERTAIN_${action}`); // sem retry cego; reconciliacao no DO
+    }
+    if (receipt.status !== resp.status) throw Error(`RECEIPT_BINDING_INVALID_${action}_status`);
+    if (receipt.count !== (cr ? Number(cr[1]) : null))
+      throw Error(`RECEIPT_BINDING_INVALID_${action}_count`);
+    receipts.push(receipt);
+    if (action.endsWith("_PASSWORD_LOGIN") && resp.status === 200) {
+      try { deriver.learn(identity, JSON.parse(new TextDecoder().decode(bodyBuf))); } catch {}
+    }
+    return new Response(init.method === "HEAD" || [204, 304].includes(resp.status) ? null : bodyBuf,
+      { status: resp.status, headers: resp.headers });
+  };
+  const records = await runGate(env, { transport, emit, clock });
+  return { records, receipts, mission_id: missionId, authorization_id: authorizationId,
+    unused_intentions: [...byAction.keys()] };
+}

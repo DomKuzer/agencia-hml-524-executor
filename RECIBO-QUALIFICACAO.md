@@ -95,3 +95,31 @@ Candidata elegível para aceite técnico do VKB e revisão Cyber **como código*
 elegível para despacho autenticado até: aceites, publicação aprovada (incl. DO SQLite),
 custódia formal e fronteira externa de egress ou aceitação expressa da limitação.
 NO-GO Auth live/Stage3/smoke/produção preservado.
+
+## Correcao 7593335569 item 3 / ordem 7593412286 (2026-12-10)
+- Runner canonico reutilizado verbatim (`hosted-http-gate.canonical.mjs`, blob
+  93bc6104, sha256 449e2634...); `runGate`/`validateConfig` chamados pelo
+  adaptador fechado `orchestrator.mjs`; executor.py aproximado removido.
+- Autoridade independente: intencao Ed25519 emitida fora do executor, vinculada
+  a autorizacao/missao/acao/identidade/digests/revisao SHA/prazo/audiencia
+  (gateway fixado); executor/gateway so verificam com chave publica; sem
+  fallback sintetico em live; handler /run-mission fail-closed fora do
+  dominio custodiante.
+- Uso unico duravel por autorizacao+missao+acao no DO SQLite
+  (INSERT ... ON CONFLICT DO NOTHING RETURNING antes do upstream; repeticao
+  com JTI novo bloqueada 409); estados consumed/completed/uncertain/reconciled;
+  efeito incerto persistido, sem retry cego, reconciliacao exige correlacao
+  do provedor e nao libera repeticao.
+- Recibos obrigatorios verificaveis, assinados por autoridade distinta do
+  executor, vinculados a intencao/revisao/metodo+query/status/contagem e
+  evidencia sanitizada (hash, sem corpo Auth); ausencia/invalidade = falha.
+- Regressoes executadas: equivalencia mock completa A/B distinto (fixtures
+  exatos, HEAD count/Content-Range, negativas cruzadas, 403 coluna, logout
+  204, refresh revogado como negativa HTTP, B nao afetada), autorizacao
+  invalida/expirada/revisao divergente, recibo ausente/invalido, repeticao de
+  missao com JTI novo, persistencia de efeito incerto + reconciliacao, fixture
+  cruzada, concorrencia 20x, reinicio simulado, fail-closed.
+- Limitacoes reais: nao implantado; DO/SQLite provado com mock fiel ao SQL,
+  nao no runtime Cloudflare; chaves reais, custodiante formal, fronteira de
+  egress independente e aceites VKB/Cyber/Governanca seguem pendentes;
+  NO-GO operacional preservado.
