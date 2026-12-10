@@ -1,7 +1,8 @@
 name = "agencia-hml-524-gateway"
 main = "worker.js"
 compatibility_date = "2026-12-10"
-# Secrets (administrador, fora do repo): INTENTION_HMAC_KEY, RECEIPT_HMAC_KEY
+# Secrets/vars (administrador custodiante, fora do repo): INTENTION_PUBLIC_KEY_JWK,
+# RECEIPT_SIGNING_KEY_JWK, CC524_REVISION_SHA, CC524_USER_A_ID, CC524_USER_B_ID
 # NAO publicado nesta etapa; substituiria o Hello World somente apos aceites.
 
 # Anti-replay duravel: Durable Object com SQLite (unico backend DO no Workers Free).

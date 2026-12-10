@@ -1,8 +1,11 @@
-// Gateway Cloudflare candidato operacional #524 (substitui Hello World na candidata; NAO publicado).
-// Contrato fechado HML + intencao aprovada de uso unico + anti-replay + recibo assinado HMAC.
-// Segredos somente via bindings (env.INTENTION_HMAC_KEY / env.RECEIPT_HMAC_KEY); nenhum valor no codigo.
-// LIMITE: anti-replay em memoria do isolate; durabilidade entre isolates exige Durable Object/KV
-// provisionado pelo administrador (nao provisionado nesta etapa, sem custo assumido).
+// Gateway custodiante candidato #524 (NAO publicado). Correcao 7593335569 item 3:
+// intencao Ed25519 de autoridade externa separada (so chave publica aqui),
+// uso unico duravel por autorizacao+missao+acao no DO SQLite, recibo obrigatorio
+// assinado por autoridade de recibo distinta (chave privada so neste dominio),
+// corpo Auth nunca entra em recibo/log. Sem chave/binding: fail-closed antes do upstream.
+import { GATEWAY_URL, canonicalJson, requestDigest, sha256Hex, signEd25519,
+  validateIntentionSchema, verifyEd25519 } from "../authority.mjs";
+
 const HOST = "jdwddzodccebgaskzpnd.supabase.co";
 const EXATAS = new Set([
   "POST /auth/v1/token?grant_type=password",
@@ -16,62 +19,95 @@ const FILTROS = {
 };
 const SELECT_OK = {
   "/rest/v1/organization_members": new Set(["organization_id"]),
-  // token_secret_ref: somente HEAD de negacao, sem corpo
   "/rest/v1/channel_connections": new Set(["organization_id", "token_secret_ref"]),
 };
-const JANELA_S = 120;
+const DO_NOME = "agencia-hml-524-anti-replay";
 
-const RETENCAO_S = 3600; // mantem jti consumido 1h apos exp antes da limpeza
-const DO_NOME = "agencia-hml-524-anti-replay"; // instancia unica: autoridade global de uso unico
-
-// Durable Object SQLite: single-threaded por id, storage persistente entre reinicios/isolates.
 export class AntiReplayDO {
   constructor(ctx, env) {
-    this.ctx = ctx; this.env = env;
-    this.sql = ctx.storage.sql;
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS consumed_jti (
-      jti TEXT PRIMARY KEY, exp INTEGER NOT NULL, consumed_at INTEGER NOT NULL)`);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS idx_consumed_jti_exp ON consumed_jti(exp)");
+    this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS mission_claims (
+      claim_key TEXT PRIMARY KEY, authorization_id TEXT NOT NULL, mission_id TEXT NOT NULL,
+      action TEXT NOT NULL, jti TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
+      exp INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      provider_correlation TEXT, evidence TEXT)`);
   }
-  // Consumo atomico: INSERT OR IGNORE + rowsWritten decide vencedor; transacao quando disponivel.
-  consume(jti, exp, agoraS) {
-    const executar = () => {
-      this.sql.exec("DELETE FROM consumed_jti WHERE exp <= ?", agoraS - RETENCAO_S);
+  claim({ authorization_id, mission_id, action, jti, exp, agora }) {
+    const key = `${authorization_id}\n${mission_id}\n${action}`;
+    const run = () => {
       const cur = this.sql.exec(
-        "INSERT OR IGNORE INTO consumed_jti (jti, exp, consumed_at) VALUES (?, ?, ?)",
-        jti, exp, agoraS);
-      return cur.rowsWritten === 1;
+        `INSERT INTO mission_claims (claim_key, authorization_id, mission_id, action, jti, state, exp, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'consumed', ?, ?, ?)
+         ON CONFLICT(claim_key) DO NOTHING RETURNING claim_key, state`,
+        key, authorization_id, mission_id, action, jti, exp, agora, agora);
+      const rows = cur.toArray ? cur.toArray() : [];
+      return rows.length === 1 ? { claimed: true, state: "consumed" } : { claimed: false };
     };
-    return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(executar) : executar();
+    try { return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(run) : run(); }
+    catch { return { claimed: false, conflict: true }; } // ex.: jti repetido em outra acao
+  }
+  transition({ authorization_id, mission_id, action, from, to, agora, provider_correlation = null, evidence = null }) {
+    const key = `${authorization_id}\n${mission_id}\n${action}`;
+    const cur = this.sql.exec(
+      `UPDATE mission_claims SET state = ?, updated_at = ?,
+         provider_correlation = COALESCE(?, provider_correlation), evidence = COALESCE(?, evidence)
+       WHERE claim_key = ? AND state IN (${from.map(() => "?").join(",")}) RETURNING claim_key, state`,
+      to, agora, provider_correlation, evidence, key, ...from);
+    const rows = cur.toArray ? cur.toArray() : [];
+    return { updated: rows.length === 1, state: rows[0]?.state ?? null };
+  }
+  stateOf({ authorization_id, mission_id, action }) {
+    const key = `${authorization_id}\n${mission_id}\n${action}`;
+    const cur = this.sql.exec(
+      "SELECT state, provider_correlation FROM mission_claims WHERE claim_key = ?", key);
+    const rows = cur.toArray ? cur.toArray() : [];
+    return rows[0] ?? null;
   }
   async fetch(request) {
     const url = new URL(request.url);
-    if (request.method !== "POST" || url.pathname !== "/consume")
-      return Response.json({ error: "rota_invalida" }, { status: 404 });
-    let dados; try { dados = await request.json(); } catch { dados = null; }
-    if (!dados || typeof dados.jti !== "string" || !dados.jti || dados.jti.length > 256
-        || !Number.isInteger(dados.exp) || !Number.isInteger(dados.agora))
+    if (request.method !== "POST") return Response.json({ error: "rota_invalida" }, { status: 404 });
+    let d; try { d = await request.json(); } catch { d = null; }
+    if (!d || typeof d.authorization_id !== "string" || typeof d.mission_id !== "string"
+        || typeof d.action !== "string")
       return Response.json({ error: "dados_invalidos" }, { status: 400 });
-    const consumido = this.consume(dados.jti, dados.exp, dados.agora);
-    return Response.json({ consumed: consumido }, { status: consumido ? 200 : 409 });
-  }
-  async alarm() { // limpeza periodica opcional (agendada pelo administrador/runtime)
-    const agoraS = Math.floor(Date.now() / 1000);
-    this.sql.exec("DELETE FROM consumed_jti WHERE exp <= ?", agoraS - RETENCAO_S);
+    const agora = Number.isInteger(d.agora) ? d.agora : Math.floor(Date.now() / 1000);
+    if (url.pathname === "/claim") {
+      if (typeof d.jti !== "string" || !d.jti || !Number.isInteger(d.exp))
+        return Response.json({ error: "dados_invalidos" }, { status: 400 });
+      const r = this.claim({ ...d, agora });
+      return Response.json(r, { status: r.claimed ? 200 : 409 });
+    }
+    if (url.pathname === "/transition") {
+      const allowed = { completed: ["consumed"], uncertain: ["consumed"] };
+      if (!allowed[d.to]) return Response.json({ error: "transicao_invalida" }, { status: 400 });
+      const r = this.transition({ ...d, from: allowed[d.to], agora,
+        evidence: typeof d.evidence === "string" ? d.evidence.slice(0, 512) : null });
+      return Response.json(r, { status: r.updated ? 200 : 409 });
+    }
+    if (url.pathname === "/reconcile") {
+      // Efeito incerto so sai de 'uncertain' com correlacao do provedor; nunca libera retry.
+      if (typeof d.provider_correlation !== "string" || !d.provider_correlation)
+        return Response.json({ error: "correlacao_provedor_obrigatoria" }, { status: 400 });
+      const r = this.transition({ ...d, from: ["uncertain"], to: "reconciled", agora,
+        provider_correlation: d.provider_correlation.slice(0, 256) });
+      return Response.json(r, { status: r.updated ? 200 : 409 });
+    }
+    if (url.pathname === "/state") {
+      const s = this.stateOf(d);
+      return Response.json(s ?? { state: null }, { status: s ? 200 : 404 });
+    }
+    return Response.json({ error: "rota_invalida" }, { status: 404 });
   }
 }
 
-async function consumirJti(env, jti, exp, agoraS) {
-  if (!env?.ANTI_REPLAY) return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
+async function doCall(env, path, payload) {
+  if (!env?.ANTI_REPLAY) return null;
   try {
     const stub = env.ANTI_REPLAY.get(env.ANTI_REPLAY.idFromName(DO_NOME));
-    const r = await stub.fetch("https://anti-replay.internal/consume", {
+    return await stub.fetch(`https://anti-replay.internal${path}`, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jti, exp, agora: agoraS }) });
-    if (r.status === 200) return { ok: true };
-    if (r.status === 409) return { ok: false, erro: "replay", status: 401 };
-    return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
-  } catch { return { ok: false, erro: "anti_replay_indisponivel", status: 503 }; }
+      body: JSON.stringify(payload) });
+  } catch { return null; }
 }
 
 export function rotaPermitida(metodo, url) {
@@ -82,100 +118,141 @@ export function rotaPermitida(metodo, url) {
   for (const [k, v] of url.searchParams) {
     if (!FILTROS[url.pathname].has(k)) return false;
     if (k === "select" && !SELECT_OK[url.pathname].has(v)) return false;
-    if (k === "status" && !["active", "eq.active"].includes(v)) return false;
-    if (k !== "select" && !/^(eq\.)?[A-Za-z0-9._-]{1,128}$/.test(v)) return false;
+    if (k === "status" && v !== "eq.active") return false;
+    if (k !== "select" && !/^eq\.[A-Za-z0-9._-]{1,128}$/.test(v)) return false;
   }
   return true;
 }
 
-const enc = new TextEncoder();
-function b64urlParaBytes(s) {
-  s = s.replace(/-/g, "+").replace(/_/g, "/");
-  while (s.length % 4) s += "=";
-  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-}
-function bytesParaB64url(b) {
-  return btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-async function hmac(chave, dados) {
-  const k = await crypto.subtle.importKey("raw", enc.encode(chave), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-  return k;
-}
-export async function assinar(chave, texto) {
-  const k = await hmac(chave);
-  return bytesParaB64url(await crypto.subtle.sign("HMAC", k, enc.encode(texto)));
-}
-async function verificar(chave, texto, assinaturaB64) {
+function jwtSub(headers) {
+  const auth = headers.get("authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   try {
-    const k = await hmac(chave);
-    return await crypto.subtle.verify("HMAC", k, b64urlParaBytes(assinaturaB64), enc.encode(texto));
-  } catch { return false; }
-}
-async function sha256Hex(buf) {
-  const h = await crypto.subtle.digest("SHA-256", buf);
-  return [...new Uint8Array(h)].map((x) => x.toString(16).padStart(2, "0")).join("");
+    const payload = JSON.parse(new TextDecoder().decode(
+      Uint8Array.from(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")),
+        (c) => c.charCodeAt(0))));
+    return payload.sub ?? null;
+  } catch { return null; }
 }
 
-// Intencao: header X-Agencia-Intention = b64url(JSON{jti,iat,exp,method,path,body_sha256,identity,mission})
-// Assinatura: X-Agencia-Signature = HMAC-SHA256(INTENTION_HMAC_KEY, intentionB64)
-export async function validarIntencao(request, env, corpoBuf, agoraS = Math.floor(Date.now() / 1000)) {
-  if (!env?.INTENTION_HMAC_KEY) return { ok: false, erro: "gateway_sem_chave_intencao" };
+export async function validarIntencao(request, env, corpoTexto, agoraS = Math.floor(Date.now() / 1000)) {
+  if (!env?.INTENTION_PUBLIC_KEY_JWK) return { ok: false, erro: "gateway_sem_chave_publica_intencao", status: 503 };
+  if (!env?.RECEIPT_SIGNING_KEY_JWK) return { ok: false, erro: "gateway_sem_autoridade_recibo", status: 503 };
+  if (!env?.ANTI_REPLAY) return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
+  if (!env?.CC524_REVISION_SHA) return { ok: false, erro: "gateway_sem_revisao_fixada", status: 503 };
   const bruto = request.headers.get("x-agencia-intention");
   const assinatura = request.headers.get("x-agencia-signature");
-  if (!bruto || !assinatura) return { ok: false, erro: "intencao_ausente" };
-  if (!(await verificar(env.INTENTION_HMAC_KEY, bruto, assinatura))) return { ok: false, erro: "assinatura_invalida" };
+  if (!bruto || !assinatura) return { ok: false, erro: "intencao_ausente", status: 401 };
   let intencao;
-  try { intencao = JSON.parse(new TextDecoder().decode(b64urlParaBytes(bruto))); }
-  catch { return { ok: false, erro: "intencao_malformada" }; }
+  try { intencao = JSON.parse(new TextDecoder().decode(
+    Uint8Array.from(atob(bruto.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)))); }
+  catch { return { ok: false, erro: "intencao_malformada", status: 401 }; }
+  const schemaErro = validateIntentionSchema(intencao, agoraS);
+  if (schemaErro) return { ok: false, erro: schemaErro, status: 401 };
+  if (!(await verifyEd25519(env.INTENTION_PUBLIC_KEY_JWK, intencao, assinatura)))
+    return { ok: false, erro: "assinatura_intencao_invalida", status: 401 };
   const url = new URL(request.url);
   if (intencao.method !== request.method || intencao.path !== url.pathname + url.search)
-    return { ok: false, erro: "intencao_divergente" };
-  if (!["A", "B"].includes(intencao.identity)) return { ok: false, erro: "identidade_fora_ab" };
-  if (!(intencao.exp > agoraS && intencao.iat <= agoraS + 30 && intencao.exp - intencao.iat <= JANELA_S))
-    return { ok: false, erro: "janela_expirada" };
-  if (intencao.body_sha256 !== (await sha256Hex(corpoBuf))) return { ok: false, erro: "corpo_divergente" };
-  if (typeof intencao.jti !== "string" || !intencao.jti || intencao.jti.length > 256)
-    return { ok: false, erro: "intencao_malformada" };
-  const consumo = await consumirJti(env, intencao.jti, intencao.exp, agoraS); // consome antes do upstream
-  if (!consumo.ok) return consumo;
+    return { ok: false, erro: "intencao_divergente", status: 401 };
+  if (intencao.revision_sha !== env.CC524_REVISION_SHA)
+    return { ok: false, erro: "revisao_divergente", status: 401 };
+  const digest = await requestDigest({ method: request.method, path: intencao.path,
+    identity: intencao.identity, action: intencao.action, bodyText: corpoTexto });
+  if (digest !== intencao.request_digest) return { ok: false, erro: "digest_divergente", status: 401 };
+  // Vinculo identidade<->fixture quando derivavel sem segredo.
+  const esperadoId = env[`CC524_USER_${intencao.identity}_ID`];
+  const sub = jwtSub(request.headers);
+  if (sub && esperadoId && sub !== esperadoId)
+    return { ok: false, erro: "identidade_fixture_divergente", status: 401 };
+  const userParam = url.searchParams.get("user_id");
+  if (userParam && esperadoId && userParam !== `eq.${esperadoId}`)
+    return { ok: false, erro: "identidade_fixture_divergente", status: 401 };
+  if (corpoTexto) {
+    try { const b = JSON.parse(corpoTexto);
+      if (b.email && b.email !== `cc524-session-fixture-${intencao.identity.toLowerCase()}@hml.invalid`)
+        return { ok: false, erro: "identidade_fixture_divergente", status: 401 };
+    } catch { return { ok: false, erro: "corpo_malformado", status: 400 }; }
+  }
+  // Uso unico duravel por autorizacao+missao+acao, consumido ANTES do upstream.
+  const claim = await doCall(env, "/claim", { authorization_id: intencao.authorization_id,
+    mission_id: intencao.mission_id, action: intencao.action, jti: intencao.jti,
+    exp: intencao.exp, agora: agoraS });
+  if (!claim) return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
+  if (claim.status === 409) return { ok: false, erro: "missao_ja_consumida", status: 409 };
+  if (claim.status !== 200) return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
   return { ok: true, intencao };
+}
+
+async function emitirRecibo(env, intencao, { method, path, status, count, classification, corpoBuf }) {
+  const recibo = { v: 1, authorization_id: intencao.authorization_id, mission_id: intencao.mission_id,
+    action: intencao.action, identity: intencao.identity, jti: intencao.jti,
+    intention_digest: await sha256Hex(canonicalJson(intencao)),
+    revision_sha: intencao.revision_sha, method, path, status, count, classification,
+    body_sha256: await sha256Hex(corpoBuf), ts: new Date().toISOString() };
+  const bruto = Buffer.from(JSON.stringify(recibo)).toString("base64url");
+  return { bruto, assinatura: await signEd25519(env.RECEIPT_SIGNING_KEY_JWK, recibo) };
 }
 
 export async function handle(request, env = {}, fetchImpl = fetch) {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/__agencia_health") {
-    return Response.json({ status: "ok", mode: "gateway-candidato", host: HOST,
-      intention_key_configured: Boolean(env.INTENTION_HMAC_KEY),
-      receipt_key_configured: Boolean(env.RECEIPT_HMAC_KEY),
-      anti_replay_configured: Boolean(env.ANTI_REPLAY), authenticated_test: false });
+    return Response.json({ status: "ok", mode: "gateway-custodiante-candidato", host: HOST,
+      gateway: GATEWAY_URL, intention_authority_configured: Boolean(env.INTENTION_PUBLIC_KEY_JWK),
+      receipt_authority_configured: Boolean(env.RECEIPT_SIGNING_KEY_JWK),
+      anti_replay_configured: Boolean(env.ANTI_REPLAY),
+      revision_pinned: Boolean(env.CC524_REVISION_SHA), authenticated_test: false });
   }
   if (!rotaPermitida(request.method, url))
     return Response.json({ error: "contrato_violado" }, { status: 403 });
   const corpoBuf = ["GET", "HEAD"].includes(request.method)
     ? new ArrayBuffer(0) : await request.arrayBuffer();
-  const v = await validarIntencao(request, env, corpoBuf);
+  const corpoTexto = new TextDecoder().decode(corpoBuf);
+  const v = await validarIntencao(request, env, corpoTexto);
   if (!v.ok) return Response.json({ error: v.erro }, { status: v.status ?? 401 });
+  const intencao = v.intencao;
   const headers = new Headers(request.headers);
   for (const h of ["host", "x-agencia-intention", "x-agencia-signature"]) headers.delete(h);
-  const resp = await fetchImpl(`https://${HOST}${url.pathname}${url.search}`, {
-    method: request.method, headers,
-    body: ["GET", "HEAD"].includes(request.method) ? undefined : corpoBuf,
-    redirect: "manual",
-  });
-  if (resp.status >= 300 && resp.status < 400)
-    return Response.json({ error: "redirect_recusado" }, { status: 502 });
+  const agora = Math.floor(Date.now() / 1000);
+  const transitar = (to, evidence) => doCall(env, "/transition",
+    { authorization_id: intencao.authorization_id, mission_id: intencao.mission_id,
+      action: intencao.action, to, agora, evidence });
+  let resp;
+  try {
+    resp = await fetchImpl(`https://${HOST}${url.pathname}${url.search}`, {
+      method: request.method, headers,
+      body: ["GET", "HEAD"].includes(request.method) ? undefined : corpoBuf,
+      redirect: "manual" });
+  } catch {
+    await transitar("uncertain", "UPSTREAM_NETWORK_ERROR");
+    const rec = await emitirRecibo(env, intencao, { method: request.method,
+      path: url.pathname + url.search, status: 0, count: null,
+      classification: "EFFECT_UNCERTAIN", corpoBuf: new ArrayBuffer(0) });
+    return Response.json({ error: "efeito_incerto" }, { status: 502, headers: {
+      "x-agencia-receipt": rec.bruto, "x-agencia-receipt-signature": rec.assinatura } });
+  }
+  if (resp.status >= 300 && resp.status < 400) {
+    await transitar("uncertain", "UPSTREAM_REDIRECT_REFUSED");
+    const rec = await emitirRecibo(env, intencao, { method: request.method,
+      path: url.pathname + url.search, status: resp.status, count: null,
+      classification: "EFFECT_UNCERTAIN", corpoBuf: new ArrayBuffer(0) });
+    return Response.json({ error: "redirect_recusado" }, { status: 502, headers: {
+      "x-agencia-receipt": rec.bruto, "x-agencia-receipt-signature": rec.assinatura } });
+  }
+  const corpoSaida = request.method === "HEAD" ? null : await resp.arrayBuffer();
+  const cr = /^(?:\d+-\d+|\*)\/(\d+)$/.exec(resp.headers.get("content-range") || "");
+  const count = cr ? Number(cr[1]) : null;
+  // Negativa HTTP observada (4xx) e conclusao, nao incerteza; 5xx = efeito incerto.
+  const incerto = resp.status >= 500;
+  await transitar(incerto ? "uncertain" : "completed", `HTTP_${resp.status}`);
+  const rec = await emitirRecibo(env, intencao, { method: request.method,
+    path: url.pathname + url.search, status: resp.status, count,
+    classification: incerto ? "EFFECT_UNCERTAIN" : (resp.status >= 400 ? "HTTP_NEGATIVE_OBSERVED" : "HTTP_OBSERVED"),
+    corpoBuf: corpoSaida ?? new ArrayBuffer(0) });
   const saida = new Headers(resp.headers);
   saida.delete("location"); saida.delete("set-cookie");
-  const corpoSaida = request.method === "HEAD" ? null : await resp.arrayBuffer();
-  if (env.RECEIPT_HMAC_KEY) {
-    const recibo = { jti: v.intencao.jti, mission: v.intencao.mission, identity: v.intencao.identity,
-      method: request.method, path: url.pathname, status: resp.status,
-      ts: new Date().toISOString(), body_sha256: await sha256Hex(corpoSaida ?? new ArrayBuffer(0)) };
-    const bruto = bytesParaB64url(enc.encode(JSON.stringify(recibo)));
-    saida.set("x-agencia-receipt", bruto);
-    saida.set("x-agencia-receipt-signature", await assinar(env.RECEIPT_HMAC_KEY, bruto));
-  }
-  return new Response(corpoSaida, { status: resp.status, headers: saida });
+  saida.set("x-agencia-receipt", rec.bruto);
+  saida.set("x-agencia-receipt-signature", rec.assinatura);
+  return new Response([204, 304].includes(resp.status) ? null : corpoSaida, { status: resp.status, headers: saida });
 }
 
 export default { fetch: (request, env) => handle(request, env) };
