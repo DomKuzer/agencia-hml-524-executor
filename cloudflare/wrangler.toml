@@ -1,0 +1,15 @@
+name = "agencia-hml-524-gateway"
+main = "worker.js"
+compatibility_date = "2026-12-10"
+# Secrets (administrador, fora do repo): INTENTION_HMAC_KEY, RECEIPT_HMAC_KEY
+# NAO publicado nesta etapa; substituiria o Hello World somente apos aceites.
+
+# Anti-replay duravel: Durable Object com SQLite (unico backend DO no Workers Free).
+# KV nao e autoridade de uso unico (consistencia eventual) e nao e usado aqui.
+[[durable_objects.bindings]]
+name = "ANTI_REPLAY"
+class_name = "AntiReplayDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AntiReplayDO"]
