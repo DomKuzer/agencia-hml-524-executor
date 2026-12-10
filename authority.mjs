@@ -38,11 +38,14 @@ export async function signEd25519(privateJwk, payloadObj) {
   return b64url(sig);
 }
 const isStr = (v, max = 256) => typeof v === "string" && v.length > 0 && v.length <= max;
-export const INTENTION_FIELDS = ["v","authorization_id","mission_id","action","identity","method","path","request_digest","config_digest","plan_digest","revision_sha","aud","jti","iat","exp"];
+export const INTENTION_FIELDS = ["v","authorization_id","mission_id","run_id","sandbox_id","exec_id","sequence_index","action","identity","method","path","request_digest","config_digest","plan_digest","revision_sha","aud","jti","iat","exp"];
 export function validateIntentionSchema(p, agoraS = Math.floor(Date.now() / 1000)) {
   if (!p || typeof p !== "object" || Array.isArray(p)) return "intencao_malformada";
   if (Object.keys(p).sort().join(",") !== [...INTENTION_FIELDS].sort().join(",")) return "intencao_schema";
-  if (p.v !== 1 || !isStr(p.authorization_id) || !isStr(p.mission_id) || !isStr(p.action, 96)
+  if (p.v !== 1 || !isStr(p.authorization_id) || !isStr(p.mission_id) || !isStr(p.run_id)
+      || !isStr(p.sandbox_id, 128) || !isStr(p.exec_id, 128)
+      || !Number.isInteger(p.sequence_index) || p.sequence_index < 0 || p.sequence_index > 64
+      || !isStr(p.action, 96)
       || !["A","B"].includes(p.identity) || !isStr(p.method, 8) || !isStr(p.path, 512)
       || !/^[a-f0-9]{64}$/.test(p.request_digest || "") || !/^[a-f0-9]{64}$/.test(p.config_digest || "") || !/^[a-f0-9]{64}$/.test(p.plan_digest || "")
       || !/^[a-f0-9]{40}$/.test(p.revision_sha || "") || p.aud !== GATEWAY_URL
@@ -68,18 +71,43 @@ export async function configDigest(cfg) {
     users: cfg.users.map((u) => ({ label: u.label, email: u.email, userId: u.userId, org: u.org })),
   }));
 }
-export const RECEIPT_FIELDS = ["v","authorization_id","mission_id","action","identity","jti","intention_digest","config_digest","plan_digest","revision_sha","method","path","status","count","classification","body_sha256","sandbox_id","exec_id","ts"];
+export const RECEIPT_FIELDS = ["v","authorization_id","mission_id","run_id","action","identity","jti","intention_digest","config_digest","plan_digest","revision_sha","method","path","status","count","classification","body_sha256","sandbox_id","exec_id","ts"];
 export function validateReceiptSchema(r) {
   if (!r || typeof r !== "object") return "recibo_malformado";
   if (Object.keys(r).sort().join(",") !== [...RECEIPT_FIELDS].sort().join(",")) return "recibo_schema";
-  if (r.v !== 1 || !Number.isInteger(r.status) || !(r.count === null || Number.isInteger(r.count))
-      || !/^[a-f0-9]{64}$/.test(r.intention_digest || "") || !/^[a-f0-9]{64}$/.test(r.body_sha256 || ""))
+  if (r.v !== 1 || !isStr(r.authorization_id) || !isStr(r.mission_id) || !isStr(r.run_id)
+      || !isStr(r.sandbox_id, 128) || !isStr(r.exec_id, 128) || !isStr(r.action, 96)
+      || !["A","B"].includes(r.identity) || !isStr(r.jti) || !isStr(r.method, 8) || !isStr(r.path, 512)
+      || !/^[a-f0-9]{40}$/.test(r.revision_sha || "")
+      || !/^[a-f0-9]{64}$/.test(r.config_digest || "") || !/^[a-f0-9]{64}$/.test(r.plan_digest || "")
+      || !Number.isInteger(r.status) || r.status < 0 || r.status > 599
+      || !(r.count === null || (Number.isInteger(r.count) && r.count >= 0))
+      || !["HTTP_OBSERVED","HTTP_NEGATIVE_OBSERVED","EFFECT_UNCERTAIN"].includes(r.classification)
+      || !/^[a-f0-9]{64}$/.test(r.intention_digest || "") || !/^[a-f0-9]{64}$/.test(r.body_sha256 || "")
+      || typeof r.ts !== "string" || Number.isNaN(Date.parse(r.ts)))
     return "recibo_schema";
   return null;
 }
 
 // Plano completo de acoes da missao: digest vincula autorizacao+missao+config+revisao+acoes.
-export async function planDigest({ authorization_id, mission_id, config_digest, revision_sha, actions }) {
-  return sha256Hex(canonicalJson({ authorization_id, mission_id, config_digest, revision_sha,
-    actions: [...actions].sort() }));
+// Digest do plano ORDENADO (sequencia canonica) + descritores completos quando presentes.
+export async function planDigest({ authorization_id, mission_id, run_id, sandbox_id, exec_id,
+    config_digest, revision_sha, actions, descriptors = null }) {
+  return sha256Hex(canonicalJson({ authorization_id, mission_id, run_id, sandbox_id, exec_id,
+    config_digest, revision_sha, actions: [...actions], descriptors }));
+}
+export const RESERVATION_FIELDS = ["v","authorization_id","mission_id","run_id","sandbox_id","exec_id","plan_digest","config_digest","revision_sha","actions","descriptors_digest","aud","iat","exp"];
+export function validateReservationSchema(p, agoraS = Math.floor(Date.now() / 1000)) {
+  if (!p || typeof p !== "object" || Array.isArray(p)) return "reserva_malformada";
+  if (Object.keys(p).sort().join(",") !== [...RESERVATION_FIELDS].sort().join(",")) return "reserva_schema";
+  if (p.v !== 1 || !isStr(p.authorization_id) || !isStr(p.mission_id) || !isStr(p.run_id)
+      || !isStr(p.sandbox_id, 128) || !isStr(p.exec_id, 128)
+      || !/^[a-f0-9]{64}$/.test(p.plan_digest || "") || !/^[a-f0-9]{64}$/.test(p.config_digest || "")
+      || !/^[a-f0-9]{64}$/.test(p.descriptors_digest || "")
+      || !/^[a-f0-9]{40}$/.test(p.revision_sha || "") || p.aud !== GATEWAY_URL
+      || !Array.isArray(p.actions) || p.actions.length === 0 || p.actions.length > 64
+      || p.actions.some((a) => !isStr(a, 96)) || new Set(p.actions).size !== p.actions.length
+      || !Number.isInteger(p.iat) || !Number.isInteger(p.exp)) return "reserva_schema";
+  if (!(p.exp > agoraS && p.iat <= agoraS + 30 && p.exp - p.iat <= 900)) return "reserva_janela";
+  return null;
 }

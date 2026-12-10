@@ -22,3 +22,17 @@ Sem deploy, sem credenciais reais, sem sandbox, sem custo, sem teste autenticado
 
 Testes: `node tests/orchestrator.test.mjs` e `node cloudflare/worker.test.mjs`
 (upstream ficticio, zero rede real). Ver RECIBO-QUALIFICACAO.md.
+
+Delta residual VKB 7597349242 + Cyber 7597341141: headers de transporte
+Cloudflare descartados explicitamente e upstream construido so com campos de
+aplicacao aprovados; timeout/no-store preservados; recibo HEAD uncertain
+assina bytes vazios; reserva exclusiva atomica missao/autorizacao/run/
+sandbox/exec antes do primeiro efeito com sequencia canonica no DO (so
+cleanup elegivel apos bloqueio); segundo run bloqueado inclusive com nova
+autorizacao; readback de transicao quando resposta do DO se perde, sem alegar
+persistencia nao confirmada; evidencia de reconciliacao completa+assinatura
+persistida vinculada ao claim/run; sandbox_id/exec_id/run_id obrigatorios em
+intencao/reserva/recibo e confrontados; server local 127.0.0.1 com invocacao
+assinada vinculada (header textual nao autentica); sessoes A/B vinculadas por
+hash de token/refresh observados do provedor no dominio custodiante (decode
+nao e autenticacao; residual JWT pos-logout legitimo preservado).

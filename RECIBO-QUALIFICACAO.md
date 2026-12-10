@@ -140,3 +140,31 @@ NO-GO Auth live/Stage3/smoke/produção preservado.
   caminho Workers (API Web; nodejs_compat declarado).
 - Descrições históricas Python/HMAC acima referem-se a revisões superadas e não
   descrevem esta revisão.
+
+## (h) Delta residual VKB 7597349242 + Cyber 7597341141
+- Transporte: metadados Cloudflare/HTTP client descartados explicitamente,
+  upstream construido apenas com apikey/authorization/content-type/prefer
+  aprovados e valores validados; headers de aplicacao indevidos recusados.
+  Timeout (signal do runner / AbortSignal 15s no gateway) e cache no-store
+  preservados nos dois saltos, efeito incerto sem retry. Recibo HEAD
+  uncertain assina bytes vazios.
+- Persistencia: commit com resposta DO perdida e confirmado por readback de
+  estado/envelope; commit indeterminado mantem bloqueio e devolve envelope
+  persistido; DO indisponivel nunca e alegado como uncertain persistido
+  (x-agencia-persistence: unconfirmed). Evidencia de reconciliacao completa
+  + assinatura persistidas e vinculadas a claim/run/sandbox/exec/corrrelacao.
+  Recibos assinados completos com sandbox_id/exec_id/run_id obrigatorios,
+  fixados no despacho e confrontados no orquestrador/schema.
+- Invocacao/reserva/sessoes: server somente 127.0.0.1 com invocacao Ed25519
+  vinculada a autorizacao/missao/run/sandbox/exec/digest; reserva atomica
+  exclusiva da missao antes do primeiro efeito, sequencia canonica de acoes
+  no DO, somente cleanup elegivel apos bloqueio, segundo run bloqueado
+  inclusive com nova autorizacao sem reconciliacao + decisao canonica.
+  Preflight de descritores completos metodo/path/identidade/sequencia.
+  Tokens/refresh vinculados por hash a sessao observada/validada do provedor
+  no dominio custodiante; residual JWT legitimo preservado.
+- Regressoes: transporte/timeout/cache, HEAD hash vazio, reserva exclusiva,
+  sequencia, readback, reconciliacao completa, binding sessao, server
+  invocacao assinada, alem das anteriores. Limitacoes: nao implantado, DO
+  com mock fiel ao SQL, gateway ainda sob conta da agencia, custodiante/
+  egress independente e aceites pendentes; NO-GO operacional.

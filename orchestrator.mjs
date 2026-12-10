@@ -6,7 +6,7 @@
 import { BASE, runGate, validateConfig } from "./hosted-http-gate.canonical.mjs";
 import { GATEWAY_URL, b64urlJson, canonicalJson, configDigest, parseB64urlJson, planDigest,
   requestDigest, sha256Hex, signEd25519, validateIntentionSchema, validateReceiptSchema,
-  verifyEd25519 } from "./authority.mjs";
+  validateReservationSchema, verifyEd25519 } from "./authority.mjs";
 
 export { BASE, validateConfig };
 
@@ -84,7 +84,41 @@ export const EXPECTED_ACTIONS = ["A_PASSWORD_LOGIN","A_AUTH_USER","A_ACTIVE_MEMB
   "B_CROSS_A","B_RESTRICTED_COLUMN","A_LOCAL_LOGOUT","A_REFRESH_AFTER_LOCAL_LOGOUT",
   "A_ACCESS_AFTER_LOCAL_LOGOUT","B_DISPOSABLE_UNAFFECTED","B_LOCAL_LOGOUT",
   "A_CLEANUP_LOGOUT","B_CLEANUP_LOGOUT"];
-export async function runMission({ env, intentions, receiptPublicKeyJwk, intentionPublicKeyJwk,
+// Descritores canonicos completos (acao/identidade/metodo/path) na ordem do runGate.
+export function expectedDescriptors(cfg) {
+  const [A, B] = cfg.users;
+  const head = (table, params) => `/rest/v1/${table}?${new URLSearchParams(params)}`;
+  const member = (u, expected) => head("organization_members",
+    { select: "organization_id", user_id: `eq.${u.userId}`, status: "eq.active",
+      ...(expected ? { organization_id: `eq.${u.org}` } : {}) });
+  const chan = (org, select = "organization_id") =>
+    head("channel_connections", { select, organization_id: `eq.${org}` });
+  const d = (action, identity, method, path) => ({ action, identity, method, path });
+  return [
+    d("A_PASSWORD_LOGIN","A","POST","/auth/v1/token?grant_type=password"),
+    d("A_AUTH_USER","A","GET","/auth/v1/user"),
+    d("A_ACTIVE_MEMBERSHIP","A","HEAD",member(A,false)),
+    d("A_EXPECTED_MEMBERSHIP","A","HEAD",member(A,true)),
+    d("B_PASSWORD_LOGIN","B","POST","/auth/v1/token?grant_type=password"),
+    d("B_AUTH_USER","B","GET","/auth/v1/user"),
+    d("B_ACTIVE_MEMBERSHIP","B","HEAD",member(B,false)),
+    d("B_EXPECTED_MEMBERSHIP","B","HEAD",member(B,true)),
+    d("A_OWN_WITNESS","A","HEAD",chan(A.org)),
+    d("B_OWN_WITNESS","B","HEAD",chan(B.org)),
+    d("A_CROSS_B","A","HEAD",chan(B.org)),
+    d("A_RESTRICTED_COLUMN","A","HEAD",chan(A.org,"token_secret_ref")),
+    d("B_CROSS_A","B","HEAD",chan(A.org)),
+    d("B_RESTRICTED_COLUMN","B","HEAD",chan(B.org,"token_secret_ref")),
+    d("A_LOCAL_LOGOUT","A","POST","/auth/v1/logout?scope=local"),
+    d("A_REFRESH_AFTER_LOCAL_LOGOUT","A","POST","/auth/v1/token?grant_type=refresh_token"),
+    d("A_ACCESS_AFTER_LOCAL_LOGOUT","A","HEAD",chan(A.org)),
+    d("B_DISPOSABLE_UNAFFECTED","B","HEAD",chan(B.org)),
+    d("B_LOCAL_LOGOUT","B","POST","/auth/v1/logout?scope=local"),
+    d("A_CLEANUP_LOGOUT","A","POST","/auth/v1/logout?scope=local"),
+    d("B_CLEANUP_LOGOUT","B","POST","/auth/v1/logout?scope=local"),
+  ];
+}
+export async function runMission({ env, intentions, reservation, receiptPublicKeyJwk, intentionPublicKeyJwk,
     callerId, callerSigningKeyJwk, gatewayFetch = fetch, emit = () => {}, clock = () => Date.now() }) {
   const cfg = validateConfig(env); // canonico: fixtures exatos, SHA, aprovacoes
   if (env.CC524_EXECUTOR_DOMAIN !== "custodian") throw Error("CUSTODIAN_DOMAIN_REQUIRED");
@@ -93,17 +127,26 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk, intenti
   if (!callerId || !callerSigningKeyJwk) throw Error("CALLER_AUTHORITY_REQUIRED");
   if (!Array.isArray(intentions) || intentions.length === 0) throw Error("INTENTIONS_REQUIRED");
   const cfgDigest = await configDigest(cfg);
+  const descriptors = expectedDescriptors(cfg);
+  const descriptorByAction = new Map(descriptors.map((d, i) => [d.action, { ...d, sequence_index: i }]));
+  const descriptorsDigest = await sha256Hex(canonicalJson(descriptors));
   const byAction = new Map();
-  let missionId = null, authorizationId = null;
+  let missionId = null, authorizationId = null, runId = null, sandboxId = null, execId = null;
   for (const item of intentions) {
     const p = item?.payload;
     const erro = validateIntentionSchema(p, Math.floor(clock() / 1000));
     if (erro) throw Error(`INTENTION_${erro.toUpperCase()}`);
     if (p.revision_sha !== cfg.reviewedSha) throw Error("INTENTION_REVISION_DENIED");
     if (p.config_digest !== cfgDigest) throw Error("INTENTION_CONFIG_DENIED");
-    if (missionId === null) { missionId = p.mission_id; authorizationId = p.authorization_id; }
-    if (p.mission_id !== missionId || p.authorization_id !== authorizationId)
+    if (missionId === null) { missionId = p.mission_id; authorizationId = p.authorization_id;
+      runId = p.run_id; sandboxId = p.sandbox_id; execId = p.exec_id; }
+    if (p.mission_id !== missionId || p.authorization_id !== authorizationId
+        || p.run_id !== runId || p.sandbox_id !== sandboxId || p.exec_id !== execId)
       throw Error("INTENTION_MISSION_MIXED");
+    const desc = descriptorByAction.get(p.action);
+    if (!desc || desc.identity !== p.identity || desc.method !== p.method || desc.path !== p.path
+        || desc.sequence_index !== p.sequence_index)
+      throw Error(`INTENTION_DESCRIPTOR_DENIED_${p.action}`);
     if (byAction.has(p.action)) throw Error("INTENTION_ACTION_DUPLICATED");
     byAction.set(p.action, item);
   }
@@ -113,12 +156,33 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk, intenti
   if (actions.sort().join(",") !== [...EXPECTED_ACTIONS].sort().join(","))
     throw Error("INTENTION_PLAN_INCOMPLETE");
   const expectedPlan = await planDigest({ authorization_id: authorizationId, mission_id: missionId,
-    config_digest: cfgDigest, revision_sha: cfg.reviewedSha, actions: EXPECTED_ACTIONS });
+    run_id: runId, sandbox_id: sandboxId, exec_id: execId,
+    config_digest: cfgDigest, revision_sha: cfg.reviewedSha, actions: EXPECTED_ACTIONS, descriptors });
   for (const item of intentions) {
     if (item.payload.plan_digest !== expectedPlan) throw Error("INTENTION_PLAN_DENIED");
     if (!(await verifyEd25519(intentionPublicKeyJwk, item.payload, item.signature || "")))
       throw Error("INTENTION_SIGNATURE_DENIED");
   }
+  // Reserva exclusiva da missao/autorizacao/run/sandbox/exec ANTES do primeiro
+  // efeito, assinada pela autoridade externa; segundo run (mesmo nova
+  // autorizacao) e bloqueado no DO sem reconciliacao + decisao canonica.
+  const rp = reservation?.payload;
+  if (!rp || validateReservationSchema(rp, Math.floor(clock() / 1000))
+      || rp.authorization_id !== authorizationId || rp.mission_id !== missionId
+      || rp.run_id !== runId || rp.sandbox_id !== sandboxId || rp.exec_id !== execId
+      || rp.plan_digest !== expectedPlan || rp.config_digest !== cfgDigest
+      || rp.revision_sha !== cfg.reviewedSha || rp.descriptors_digest !== descriptorsDigest
+      || rp.actions.join(",") !== EXPECTED_ACTIONS.join(",")
+      || !(await verifyEd25519(intentionPublicKeyJwk, rp, reservation.signature || "")))
+    throw Error("MISSION_RESERVATION_DENIED");
+  const reserveResp = await gatewayFetch(`${GATEWAY_URL}/__agencia_reserve`, {
+    method: "POST", cache: "no-store", redirect: "manual",
+    signal: AbortSignal.timeout(15000),
+    headers: { "content-type": "application/json", "x-agencia-caller": callerId,
+      "x-agencia-caller-signature": await signEd25519(callerSigningKeyJwk,
+        { caller_id: callerId, reservation_digest: await sha256Hex(canonicalJson(rp)) }) },
+    body: JSON.stringify({ reservation: rp, signature: reservation.signature }) });
+  if (reserveResp.status !== 200) throw Error(`MISSION_RESERVATION_BLOCKED_${reserveResp.status}`);
   const deriver = makeActionDeriver(cfg);
   const receipts = []; const records = [];
   const transport = async (urlString, init = {}) => {
@@ -138,13 +202,17 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk, intenti
       bodyText: typeof init.body === "string" ? init.body : "" });
     if (digest !== p.request_digest) throw Error(`INTENTION_DIGEST_DENIED_${action}`);
     const callerPayload = { caller_id: callerId, authorization_id: authorizationId,
-      mission_id: missionId, action, jti: p.jti };
+      mission_id: missionId, run_id: runId, sandbox_id: sandboxId, exec_id: execId,
+      sequence_index: p.sequence_index, action, jti: p.jti };
     const headers = { ...(init.headers || {}),
       "x-agencia-intention": b64urlJson(p), "x-agencia-signature": item.signature,
       "x-agencia-caller": callerId,
       "x-agencia-caller-signature": await signEd25519(callerSigningKeyJwk, callerPayload) };
+    // Preserva timeout (signal do runner) e cache no-store; sem retry.
     const resp = await gatewayFetch(`${GATEWAY_URL}${path}`, {
-      method: init.method || "GET", headers, body: init.body, redirect: "manual" });
+      method: init.method || "GET", headers, body: init.body, redirect: "manual",
+      cache: init.cache || "no-store",
+      signal: init.signal || AbortSignal.timeout(15000) });
     const bodyBuf = init.method === "HEAD" ? new ArrayBuffer(0) : await resp.arrayBuffer();
     // Recibo obrigatorio e verificavel; ausencia/invalidade = falha (efeito incerto).
     const receiptB64 = resp.headers.get("x-agencia-receipt");
@@ -157,7 +225,8 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk, intenti
     if (!(await verifyEd25519(receiptPublicKeyJwk, receipt, receiptSig)))
       throw Error(`RECEIPT_SIGNATURE_INVALID_${action}`);
     const cr = /^(?:\d+-\d+|\*)\/(\d+)$/.exec(resp.headers.get("content-range") || "");
-    const expected = { authorization_id: authorizationId, mission_id: missionId, action,
+    const expected = { authorization_id: authorizationId, mission_id: missionId, run_id: runId,
+      sandbox_id: sandboxId, exec_id: execId, action,
       identity, jti: p.jti, revision_sha: cfg.reviewedSha, method: p.method, path,
       intention_digest: await sha256Hex(canonicalJson(p)), config_digest: cfgDigest,
       plan_digest: expectedPlan, body_sha256: await sha256Hex(bodyBuf) };
@@ -187,5 +256,6 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk, intenti
     throw e;
   }
   return { records, receipts, mission_id: missionId, authorization_id: authorizationId,
+    run_id: runId, sandbox_id: sandboxId, exec_id: execId,
     unused_intentions: [...byAction.keys()] };
 }
