@@ -4,7 +4,13 @@
 export const GATEWAY_URL = "https://agencia-hml-524-gateway.rogger-rep-agencia-hml-524.workers.dev";
 export const BASE_HML = "https://jdwddzodccebgaskzpnd.supabase.co";
 const enc = new TextEncoder();
-export const b64url = (b) => Buffer.from(b).toString("base64url");
+export const b64url = (b) => { const u = b instanceof Uint8Array ? b : new Uint8Array(b);
+  let bin = ""; for (const x of u) bin += String.fromCharCode(x);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+export const b64urlDecode = (s) => { const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0)); };
+export const b64urlJson = (o) => b64url(enc.encode(JSON.stringify(o)));
+export const parseB64urlJson = (s) => JSON.parse(new TextDecoder().decode(b64urlDecode(s)));
 export function canonicalJson(v) {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
@@ -22,7 +28,7 @@ async function importJwk(jwk, usages) {
 export async function verifyEd25519(publicJwk, payloadObj, signatureB64url) {
   try {
     const key = await importJwk(publicJwk, ["verify"]);
-    const sig = Buffer.from(signatureB64url, "base64url");
+    const sig = b64urlDecode(signatureB64url);
     return await crypto.subtle.verify({ name: "Ed25519" }, key, sig, enc.encode(canonicalJson(payloadObj)));
   } catch { return false; }
 }
@@ -32,13 +38,13 @@ export async function signEd25519(privateJwk, payloadObj) {
   return b64url(sig);
 }
 const isStr = (v, max = 256) => typeof v === "string" && v.length > 0 && v.length <= max;
-export const INTENTION_FIELDS = ["v","authorization_id","mission_id","action","identity","method","path","request_digest","config_digest","revision_sha","aud","jti","iat","exp"];
+export const INTENTION_FIELDS = ["v","authorization_id","mission_id","action","identity","method","path","request_digest","config_digest","plan_digest","revision_sha","aud","jti","iat","exp"];
 export function validateIntentionSchema(p, agoraS = Math.floor(Date.now() / 1000)) {
   if (!p || typeof p !== "object" || Array.isArray(p)) return "intencao_malformada";
   if (Object.keys(p).sort().join(",") !== [...INTENTION_FIELDS].sort().join(",")) return "intencao_schema";
   if (p.v !== 1 || !isStr(p.authorization_id) || !isStr(p.mission_id) || !isStr(p.action, 96)
       || !["A","B"].includes(p.identity) || !isStr(p.method, 8) || !isStr(p.path, 512)
-      || !/^[a-f0-9]{64}$/.test(p.request_digest || "") || !/^[a-f0-9]{64}$/.test(p.config_digest || "")
+      || !/^[a-f0-9]{64}$/.test(p.request_digest || "") || !/^[a-f0-9]{64}$/.test(p.config_digest || "") || !/^[a-f0-9]{64}$/.test(p.plan_digest || "")
       || !/^[a-f0-9]{40}$/.test(p.revision_sha || "") || p.aud !== GATEWAY_URL
       || !isStr(p.jti) || !Number.isInteger(p.iat) || !Number.isInteger(p.exp)) return "intencao_schema";
   if (!(p.exp > agoraS && p.iat <= agoraS + 30 && p.exp - p.iat <= 900)) return "intencao_janela";
@@ -62,7 +68,7 @@ export async function configDigest(cfg) {
     users: cfg.users.map((u) => ({ label: u.label, email: u.email, userId: u.userId, org: u.org })),
   }));
 }
-export const RECEIPT_FIELDS = ["v","authorization_id","mission_id","action","identity","jti","intention_digest","revision_sha","method","path","status","count","classification","body_sha256","ts"];
+export const RECEIPT_FIELDS = ["v","authorization_id","mission_id","action","identity","jti","intention_digest","config_digest","plan_digest","revision_sha","method","path","status","count","classification","body_sha256","sandbox_id","exec_id","ts"];
 export function validateReceiptSchema(r) {
   if (!r || typeof r !== "object") return "recibo_malformado";
   if (Object.keys(r).sort().join(",") !== [...RECEIPT_FIELDS].sort().join(",")) return "recibo_schema";
@@ -70,4 +76,10 @@ export function validateReceiptSchema(r) {
       || !/^[a-f0-9]{64}$/.test(r.intention_digest || "") || !/^[a-f0-9]{64}$/.test(r.body_sha256 || ""))
     return "recibo_schema";
   return null;
+}
+
+// Plano completo de acoes da missao: digest vincula autorizacao+missao+config+revisao+acoes.
+export async function planDigest({ authorization_id, mission_id, config_digest, revision_sha, actions }) {
+  return sha256Hex(canonicalJson({ authorization_id, mission_id, config_digest, revision_sha,
+    actions: [...actions].sort() }));
 }

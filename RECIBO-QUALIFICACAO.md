@@ -123,3 +123,20 @@ NO-GO Auth live/Stage3/smoke/produção preservado.
   nao no runtime Cloudflare; chaves reais, custodiante formal, fronteira de
   egress independente e aceites VKB/Cyber/Governanca seguem pendentes;
   NO-GO operacional preservado.
+
+## (g) Correção residual 7596897949 Frente 1 (estado atual)
+- Transição/recibo confirmados no DO antes de sucesso; falha de commit, corpo ou
+  assinatura após consumo classifica `uncertain` persistentemente com envelope
+  assinado, sem liberar retry. Reconciliação de `consumed` órfão/`uncertain` exige
+  evidência assinada por autoridade independente (mera string recusada).
+- Claim vinculado à autorização durável única (missão/plano/config/revisão fixados
+  na primeira ação) e ao plano completo de ações verificado em preflight.
+- Recibos completos (envelope+assinatura+metadados sandbox/exec) persistidos no DO
+  e exportados também em falha parcial pelo orquestrador/server.
+- Binding: config_digest confrontado com configuração confiável do gateway, sessão
+  JWT obrigatória vinculada à fixture, caller custodiante autenticado com
+  autoridade fixa, headers allowlist, apikey confrontada, chaves de intenção/recibo
+  sob autoridades distintas (executor só chaves públicas). Buffer removido do
+  caminho Workers (API Web; nodejs_compat declarado).
+- Descrições históricas Python/HMAC acima referem-se a revisões superadas e não
+  descrevem esta revisão.

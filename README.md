@@ -1,6 +1,6 @@
 # Candidato operacional #524 (local, nao publicado)
 
-Correcao integral do item 3 do VKB 7593335569 / ordem 7593412286.
+Correcao integral do item 3 do VKB 7593335569 e residuais 7596897949 Frente 1.
 Sem deploy, sem credenciais reais, sem sandbox, sem custo, sem teste autenticado.
 
 - `hosted-http-gate.canonical.mjs`: runner canonico VERBATIM (blob

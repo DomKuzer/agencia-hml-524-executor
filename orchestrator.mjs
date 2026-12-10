@@ -4,8 +4,9 @@
 // Intencoes sao emitidas por autoridade externa separada e entregues prontas;
 // este processo nao assina intencao, nao gera JTI e nao emite recibo proprio.
 import { BASE, runGate, validateConfig } from "./hosted-http-gate.canonical.mjs";
-import { GATEWAY_URL, canonicalJson, configDigest, requestDigest, sha256Hex,
-  validateIntentionSchema, validateReceiptSchema, verifyEd25519 } from "./authority.mjs";
+import { GATEWAY_URL, b64urlJson, canonicalJson, configDigest, parseB64urlJson, planDigest,
+  requestDigest, sha256Hex, signEd25519, validateIntentionSchema, validateReceiptSchema,
+  verifyEd25519 } from "./authority.mjs";
 
 export { BASE, validateConfig };
 
@@ -77,11 +78,19 @@ function makeActionDeriver(cfg) {
   };
 }
 
-export async function runMission({ env, intentions, receiptPublicKeyJwk,
-    gatewayFetch = fetch, emit = () => {}, clock = () => Date.now() }) {
+export const EXPECTED_ACTIONS = ["A_PASSWORD_LOGIN","A_AUTH_USER","A_ACTIVE_MEMBERSHIP",
+  "A_EXPECTED_MEMBERSHIP","B_PASSWORD_LOGIN","B_AUTH_USER","B_ACTIVE_MEMBERSHIP",
+  "B_EXPECTED_MEMBERSHIP","A_OWN_WITNESS","B_OWN_WITNESS","A_CROSS_B","A_RESTRICTED_COLUMN",
+  "B_CROSS_A","B_RESTRICTED_COLUMN","A_LOCAL_LOGOUT","A_REFRESH_AFTER_LOCAL_LOGOUT",
+  "A_ACCESS_AFTER_LOCAL_LOGOUT","B_DISPOSABLE_UNAFFECTED","B_LOCAL_LOGOUT",
+  "A_CLEANUP_LOGOUT","B_CLEANUP_LOGOUT"];
+export async function runMission({ env, intentions, receiptPublicKeyJwk, intentionPublicKeyJwk,
+    callerId, callerSigningKeyJwk, gatewayFetch = fetch, emit = () => {}, clock = () => Date.now() }) {
   const cfg = validateConfig(env); // canonico: fixtures exatos, SHA, aprovacoes
   if (env.CC524_EXECUTOR_DOMAIN !== "custodian") throw Error("CUSTODIAN_DOMAIN_REQUIRED");
   if (!receiptPublicKeyJwk) throw Error("RECEIPT_AUTHORITY_REQUIRED");
+  if (!intentionPublicKeyJwk) throw Error("INTENTION_AUTHORITY_REQUIRED");
+  if (!callerId || !callerSigningKeyJwk) throw Error("CALLER_AUTHORITY_REQUIRED");
   if (!Array.isArray(intentions) || intentions.length === 0) throw Error("INTENTIONS_REQUIRED");
   const cfgDigest = await configDigest(cfg);
   const byAction = new Map();
@@ -98,8 +107,20 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk,
     if (byAction.has(p.action)) throw Error("INTENTION_ACTION_DUPLICATED");
     byAction.set(p.action, item);
   }
+  // Preflight completo antes do primeiro efeito: plano exato, digest do plano
+  // e assinatura de TODAS as intencoes pela autoridade externa.
+  const actions = [...byAction.keys()];
+  if (actions.sort().join(",") !== [...EXPECTED_ACTIONS].sort().join(","))
+    throw Error("INTENTION_PLAN_INCOMPLETE");
+  const expectedPlan = await planDigest({ authorization_id: authorizationId, mission_id: missionId,
+    config_digest: cfgDigest, revision_sha: cfg.reviewedSha, actions: EXPECTED_ACTIONS });
+  for (const item of intentions) {
+    if (item.payload.plan_digest !== expectedPlan) throw Error("INTENTION_PLAN_DENIED");
+    if (!(await verifyEd25519(intentionPublicKeyJwk, item.payload, item.signature || "")))
+      throw Error("INTENTION_SIGNATURE_DENIED");
+  }
   const deriver = makeActionDeriver(cfg);
-  const receipts = [];
+  const receipts = []; const records = [];
   const transport = async (urlString, init = {}) => {
     const url = new URL(urlString);
     if (url.origin !== BASE) throw Error("TRANSPORT_HOST_DENIED");
@@ -116,9 +137,12 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk,
     const digest = await requestDigest({ method: p.method, path, identity, action,
       bodyText: typeof init.body === "string" ? init.body : "" });
     if (digest !== p.request_digest) throw Error(`INTENTION_DIGEST_DENIED_${action}`);
+    const callerPayload = { caller_id: callerId, authorization_id: authorizationId,
+      mission_id: missionId, action, jti: p.jti };
     const headers = { ...(init.headers || {}),
-      "x-agencia-intention": Buffer.from(JSON.stringify(p)).toString("base64url"),
-      "x-agencia-signature": item.signature };
+      "x-agencia-intention": b64urlJson(p), "x-agencia-signature": item.signature,
+      "x-agencia-caller": callerId,
+      "x-agencia-caller-signature": await signEd25519(callerSigningKeyJwk, callerPayload) };
     const resp = await gatewayFetch(`${GATEWAY_URL}${path}`, {
       method: init.method || "GET", headers, body: init.body, redirect: "manual" });
     const bodyBuf = init.method === "HEAD" ? new ArrayBuffer(0) : await resp.arrayBuffer();
@@ -127,7 +151,7 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk,
     const receiptSig = resp.headers.get("x-agencia-receipt-signature");
     if (!receiptB64 || !receiptSig) throw Error(`RECEIPT_MISSING_${action}`);
     let receipt;
-    try { receipt = JSON.parse(Buffer.from(receiptB64, "base64url").toString("utf8")); }
+    try { receipt = parseB64urlJson(receiptB64); }
     catch { throw Error(`RECEIPT_INVALID_${action}`); }
     if (validateReceiptSchema(receipt)) throw Error(`RECEIPT_INVALID_${action}`);
     if (!(await verifyEd25519(receiptPublicKeyJwk, receipt, receiptSig)))
@@ -135,25 +159,33 @@ export async function runMission({ env, intentions, receiptPublicKeyJwk,
     const cr = /^(?:\d+-\d+|\*)\/(\d+)$/.exec(resp.headers.get("content-range") || "");
     const expected = { authorization_id: authorizationId, mission_id: missionId, action,
       identity, jti: p.jti, revision_sha: cfg.reviewedSha, method: p.method, path,
-      intention_digest: await sha256Hex(canonicalJson(p)),
-      body_sha256: await sha256Hex(bodyBuf) };
+      intention_digest: await sha256Hex(canonicalJson(p)), config_digest: cfgDigest,
+      plan_digest: expectedPlan, body_sha256: await sha256Hex(bodyBuf) };
     for (const [k, val] of Object.entries(expected))
       if (receipt[k] !== val) throw Error(`RECEIPT_BINDING_INVALID_${action}_${k}`);
     if (receipt.classification === "EFFECT_UNCERTAIN") {
-      receipts.push(receipt);
+      receipts.push({ receipt, signature: receiptSig, envelope_b64: receiptB64 });
       throw Error(`EFFECT_UNCERTAIN_${action}`); // sem retry cego; reconciliacao no DO
     }
     if (receipt.status !== resp.status) throw Error(`RECEIPT_BINDING_INVALID_${action}_status`);
     if (receipt.count !== (cr ? Number(cr[1]) : null))
       throw Error(`RECEIPT_BINDING_INVALID_${action}_count`);
-    receipts.push(receipt);
+    receipts.push({ receipt, signature: receiptSig, envelope_b64: receiptB64 });
     if (action.endsWith("_PASSWORD_LOGIN") && resp.status === 200) {
       try { deriver.learn(identity, JSON.parse(new TextDecoder().decode(bodyBuf))); } catch {}
     }
     return new Response(init.method === "HEAD" || [204, 304].includes(resp.status) ? null : bodyBuf,
       { status: resp.status, headers: resp.headers });
   };
-  const records = await runGate(env, { transport, emit, clock });
+  try {
+    await runGate(env, { transport, clock,
+      emit: (r) => { records.push(r); emit(r); } });
+  } catch (e) {
+    // Falha parcial: evidencia completa preservada e exportavel.
+    e.receipts = receipts; e.records = records;
+    e.mission_id = missionId; e.authorization_id = authorizationId;
+    throw e;
+  }
   return { records, receipts, mission_id: missionId, authorization_id: authorizationId,
     unused_intentions: [...byAction.keys()] };
 }
