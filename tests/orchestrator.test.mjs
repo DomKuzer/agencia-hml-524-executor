@@ -1,7 +1,7 @@
 import assert from "node:assert";
-import { runMission } from "../orchestrator.mjs";
+import { runMission, expectedDescriptors, EXPECTED_ACTIONS } from "../orchestrator.mjs";
 import { handle, AntiReplayDO } from "../cloudflare/worker.js";
-import { GATEWAY_URL, configDigest, planDigest, requestDigest, signEd25519 } from "../authority.mjs";
+import { GATEWAY_URL, canonicalJson, configDigest, planDigest, requestDigest, sha256Hex, signEd25519 } from "../authority.mjs";
 import { validateConfig } from "../hosted-http-gate.canonical.mjs";
 import { mockNamespace } from "./helpers.mjs";
 
@@ -66,17 +66,21 @@ const ACTIONS = [
   ["B_CLEANUP_LOGOUT","B","POST","/auth/v1/logout?scope=local",""],
 ];
 let jtiSeq = 0;
+const RUN = "run-1", SANDBOX = "sbx-teste", EXEC = "exec-teste";
 async function issueIntentions({ mission = "missao-1", authorization = "auth-1",
-    signer = intentionAuth.priv, expOffset = 600, revision = SHA } = {}) {
+    signer = intentionAuth.priv, expOffset = 600, revision = SHA, run = RUN } = {}) {
   const agora = Math.floor(Date.now() / 1000);
   const out = [];
-  for (const [action, identity, method, path, body] of ACTIONS) {
-    const payload = { v: 1, authorization_id: authorization, mission_id: mission, action,
+  const descriptors = expectedDescriptors(cfg);
+  for (const [idx, [action, identity, method, path, body]] of ACTIONS.entries()) {
+    const payload = { v: 1, authorization_id: authorization, mission_id: mission,
+      run_id: run, sandbox_id: SANDBOX, exec_id: EXEC, sequence_index: idx, action,
       identity, method, path,
       request_digest: await requestDigest({ method, path, identity, action, bodyText: body }),
       config_digest: cfgDigest,
       plan_digest: await planDigest({ authorization_id: authorization, mission_id: mission,
-        config_digest: cfgDigest, revision_sha: revision, actions: ACTIONS.map((a) => a[0]) }),
+        run_id: run, sandbox_id: SANDBOX, exec_id: EXEC,
+        config_digest: cfgDigest, revision_sha: revision, actions: ACTIONS.map((a) => a[0]), descriptors }),
       revision_sha: revision, aud: GATEWAY_URL,
       jti: `jti-${++jtiSeq}`, iat: agora, exp: agora + expOffset };
     out.push({ payload, signature: await signEd25519(signer, payload) });
@@ -138,7 +142,7 @@ function makeUpstream({ crossCount = 0, failLoginNetwork = false } = {}) {
     return Response.json({}, { status: 404 });
   } };
 }
-function makeGateway(upstream, backing = { claims: new Map(), authorizations: new Map() }) {
+function makeGateway(upstream, backing = {}) {
   const gwEnv = { INTENTION_PUBLIC_KEY_JWK: intentionAuth.pub,
     RECEIPT_SIGNING_KEY_JWK: receiptAuth.priv, CC524_REVISION_SHA: SHA,
     CC524_TRUSTED_CONFIG_DIGEST: cfgDigest, CC524_PUBLISHABLE_KEY: env.KCHAT_NEXT_HML_PUBLISHABLE_KEY,
@@ -150,8 +154,20 @@ function makeGateway(upstream, backing = { claims: new Map(), authorizations: ne
   return { backing, gwEnv,
     fetch: (url, init) => handle(new Request(url, init), gwEnv, upstream.fetch) };
 }
-const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
-  env: { ...env, ...extraEnv }, intentions, receiptPublicKeyJwk: receiptAuth.pub,
+async function issueReservation(intentions, { signer = intentionAuth.priv } = {}) {
+  const p0 = intentions[0].payload; const agora = Math.floor(Date.now() / 1000);
+  const payload = { v: 1, authorization_id: p0.authorization_id, mission_id: p0.mission_id,
+    run_id: p0.run_id, sandbox_id: p0.sandbox_id, exec_id: p0.exec_id,
+    plan_digest: p0.plan_digest, config_digest: cfgDigest, revision_sha: p0.revision_sha,
+    actions: EXPECTED_ACTIONS,
+    descriptors_digest: await sha256Hex(canonicalJson(expectedDescriptors(cfg))),
+    aud: GATEWAY_URL, iat: agora, exp: agora + 600 };
+  return { payload, signature: await signEd25519(signer, payload) };
+}
+const run = async (intentions, gatewayFetch, extraEnv = {}) => runMission({
+  env: { ...env, ...extraEnv }, intentions,
+  reservation: intentions.length ? await issueReservation(intentions) : undefined,
+  receiptPublicKeyJwk: receiptAuth.pub,
   intentionPublicKeyJwk: intentionAuth.pub, callerId: "custodian-caller-1",
   callerSigningKeyJwk: callerAuth.priv, gatewayFetch });
 
@@ -217,7 +233,8 @@ const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
   const semCorr = await stub.fetch("https://anti-replay.internal/reconcile", { method: "POST",
     body: JSON.stringify({ authorization_id: "auth-1", mission_id: "m-incerto", action: "A_PASSWORD_LOGIN" }) });
   assert.equal(semCorr.status, 400);
-  const ev = { authorization_id: "auth-1", mission_id: "m-incerto", action: "A_PASSWORD_LOGIN",
+  const ev = { authorization_id: "auth-1", mission_id: "m-incerto", run_id: RUN,
+    sandbox_id: SANDBOX, exec_id: EXEC, action: "A_PASSWORD_LOGIN",
     provider_correlation: "provider-log-123", observed_state: "session_not_created",
     ts: Math.floor(Date.now() / 1000) };
   const comCorr = await stub.fetch("https://anti-replay.internal/reconcile", { method: "POST",
@@ -257,4 +274,62 @@ const run = (intentions, gatewayFetch, extraEnv = {}) => runMission({
   assert.ok([...gw.backing.claims.values()].every((r) => !r.receipt_envelope || r.receipt_signature));
   console.log("recibos parciais em falha OK", erro.receipts.length);
 }
+// 9. Segundo run da mesma missao com NOVA autorizacao/run: reserva bloqueia
+//    antes de qualquer efeito, mesmo apos missao concluida.
+{
+  const upstream = makeUpstream(); const gw = makeGateway(upstream);
+  await run(await issueIntentions({ mission: "m-exclusiva" }), gw.fetch);
+  const callsAntes = upstream.calls.length;
+  await assert.rejects(run(await issueIntentions({ mission: "m-exclusiva",
+    authorization: "auth-nova", run: "run-2" }), gw.fetch), /MISSION_RESERVATION_BLOCKED/);
+  assert.equal(upstream.calls.length, callsAntes);
+  console.log("reserva exclusiva segundo run bloqueado OK");
+}
+// 10. Timeout/cache preservados no gatewayFetch; recibo com sandbox/exec/run.
+{
+  const upstream = makeUpstream(); const gw = makeGateway(upstream);
+  const vistos = [];
+  const fetchEspiao = (url, init) => { vistos.push(init); return gw.fetch(url, init); };
+  const out = await run(await issueIntentions({ mission: "m-timeout-cache" }), fetchEspiao);
+  assert.ok(vistos.every((i) => i.cache === "no-store" && i.signal));
+  assert.ok(out.receipts.every((r) => r.receipt.sandbox_id === SANDBOX
+    && r.receipt.exec_id === EXEC && r.receipt.run_id === RUN && r.receipt.ts));
+  console.log("timeout/cache + sandbox/exec recibo OK");
+}
 console.log("orchestrator: regressoes OK");
+// 11. Server: header textual nao autentica; invocacao assinada vinculada sim.
+{
+  const { makeHandler } = await import("../server.mjs");
+  const invocationAuth = await keypair();
+  const upstream = makeUpstream(); const gw = makeGateway(upstream);
+  const intentions = await issueIntentions({ mission: "m-server" });
+  const reservation = await issueReservation(intentions);
+  const serverEnv = { ...env, CC524_CALLER_ID: "custodian-caller-1",
+    INVOCATION_PUBLIC_KEY_JWK: invocationAuth.pub,
+    RECEIPT_PUBLIC_KEY_JWK: receiptAuth.pub, INTENTION_PUBLIC_KEY_JWK: intentionAuth.pub,
+    CALLER_SIGNING_KEY_JWK: callerAuth.priv };
+  const handler = makeHandler({ env: serverEnv, gatewayFetch: gw.fetch });
+  const chamar = async (bodyObj, headers = {}) => {
+    let status = null, texto = "";
+    const req = { method: "POST", url: "/run-mission", headers,
+      [Symbol.asyncIterator]: async function* () { yield JSON.stringify(bodyObj); } };
+    const res = { writeHead: (s) => { status = s; }, end: (t) => { texto = t; } };
+    await handler(req, res);
+    return { status, dados: JSON.parse(texto) };
+  };
+  const semAssinatura = await chamar({ intentions, reservation,
+    invocation: { payload: {}, signature: "x" } }, { "x-agencia-caller": "custodian-caller-1" });
+  assert.equal(semAssinatura.status, 403);
+  assert.equal(upstream.calls.length, 0);
+  const agora = Math.floor(Date.now() / 1000);
+  const invPayload = { caller_id: "custodian-caller-1", authorization_id: "auth-1",
+    mission_id: "m-server", run_id: RUN, sandbox_id: SANDBOX, exec_id: EXEC,
+    intentions_digest: await sha256Hex(canonicalJson({ intentions, reservation })),
+    iat: agora, exp: agora + 600 };
+  const comAssinatura = await chamar({ intentions, reservation,
+    invocation: { payload: invPayload,
+      signature: await signEd25519(invocationAuth.priv, invPayload) } });
+  assert.equal(comAssinatura.status, 200);
+  assert.equal(comAssinatura.dados.sandbox_id, SANDBOX);
+  console.log("server invocacao assinada OK");
+}
