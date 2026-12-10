@@ -1,0 +1,97 @@
+# Recibo sanitizado de qualificação — candidato operacional #524
+
+Data: 2026-12-10. Checkpoint: VKB 7589383421. **Revisão candidata local, não publicada.**
+Sem deploy, sem credenciais reais, sem sandbox novo, sem custo, sem teste autenticado real.
+
+## (a) Readback dos serviços existentes (conhecido, não reconsultado nesta etapa)
+- Cloudflare `agencia-hml-524-gateway`: versão ativa reportada Hello World `860c9499`,
+  100% Ready, 2026-12-10 01:10:31 UTC, publicador `rogger.rep+agencia-hml-524@gmail.com`,
+  conta `d2b47d6a7b63c0292a45741d8ad3cc7e`. Gateway funcional existia só em prévia.
+  Esta candidata traz o `cloudflare/worker.js` funcional que substituiria o Hello World
+  somente após aceites. Permissões vigentes de deploy/rede: não reconfirmadas nesta etapa.
+- Render `agencia-hml-524-executor` (`srv-dcclv0ivcj2c73c554fg`, workspace
+  `tea-dcckldp42hec73dofi50`, Free): deploy `dep-dcclv12vcj2c73c5563g`, SHA ativo
+  `b1ff6d95067d5cfde82097cb35f72b4879b1fed8`, health dry-run. Único membro/admin conhecido
+  `rogger.rep+agencia-hml-524@gmail.com` (criar/publicar). Ator do deploy e identidade
+  efetiva do processo Render: não comprovados. GetService nas conexões VKB/Cyber retornou
+  404 (limite de acesso observado, não inexistência).
+
+## (b) Identidade runtime e separação administrativa
+- Agência separada da solicitante; contas Cloudflare/Render da agência distintas das do
+  VKB/Cyber (404 observado nos inventários deles). Rogger = aprovador da agência;
+  `vkb-lab` = aceite técnico da solicitante; Cyber revisa independentemente.
+- Identidade do processo no Render: não comprovada (plataforma não expõe UID do processo
+  no plano free); UID 999 é prova local antiga, não identidade Render.
+- Executor não detém chaves de deploy/rede: código sem credencial de Cloudflare/Render;
+  chaves HMAC e refs A/B só por secret bindings do administrador.
+
+## (c) Revisão de código candidata (diff vs b1ff6d9)
+- `executor.py` dry-run (1.163 bytes, só /health + check-destination) → executor de
+  contrato: binding A/B (HEAD organization_members/channel_connections, token_secret_ref
+  só HEAD sem corpo), login password, GET /auth/v1/user, refresh, logout scope=local,
+  intenção assinada HMAC de uso único (jti+janela 120s), anti-replay, recibos assinados
+  HMAC, reconciliação de efeito incerto sem retry cego, health sem segredo, modo
+  sintético/mock, live bloqueado sem gates VKB+Cyber+custódia. Fala só com o gateway.
+- `cloudflare/worker.js` Hello World → gateway de contrato fechado (métodos/rotas/query
+  exatos, host único HML, redirect recusado, HEAD sem corpo), autenticação do chamador
+  por intenção assinada, uso único/anti-replay, recibo assinado em header.
+- Hashes SHA-256: executor.py `096a038cbcc3f2f031161b53686cf38f1459ea34d05fb6eb4ea5151acc9575ee`;
+  worker.js `99e182a2761c94a5ff79f3ba7671af747042e20b3b6ee1ba74903a45b1dd02a5`;
+  contrato.py `74991c53766c7435edde9498f3e2dc5e33d96b3f3bdaf740d985cb488fa030ba`.
+- Runner canônico `0f6a37dc3aac4052e4c2e9a79430ee83aa4b67b3` (blob
+  `93bc6104404c4416104018da87cb2be2baad2abc`): arquivo não localizado por caminho via
+  conector nesta etapa; implementação pelo contrato descrito em 7463040851/7589383421.
+  Equivalência de código com o canônico NÃO declarada; VKB pode pinar/diffar.
+- Regressões sintéticas executadas: Python 7/7 OK (contrato, fluxo A/B completo,
+  identidade fora A/B, live bloqueado, efeito incerto, uso único, sanitização);
+  Worker Node OK (sem intenção 401, intenção válida+recibo, replay 401, redirect 502,
+  health, concorrência 20× mesmo jti = 1 sucesso/19 replay, persistência após reinício
+  simulado sobre o mesmo backing, fail-closed 503 sem binding, limpeza de expirados).
+  Upstream fictício, nenhuma rede real.
+
+## (d) Política de saída externa — capacidade ausente precisa
+- Render free (web service) **não impõe egress allowlist por destino**; o Cloudflare
+  Worker valida o que passa por ele, mas **não impede saída direta do processo Render**
+  para outros destinos. Logo, na infraestrutura atual não há fronteira externa que
+  confine todo o tráfego do executor ao host/contrato HML. Allowlist no código é
+  controle interno, não política externa (como registrou o VKB).
+- Alternativa mínima sem custo adicional: (1) executor configurado para falar só com o
+  gateway + intenção assinada de uso único verificada no gateway (implementado) reduz a
+  superfície, mas não prova confinamento; (2) confinamento comprovável exige fronteira
+  fora do processo: host administrado com firewall por UID (desenho Oracle/nftables já
+  preparado no pacote v2) ou plano/serviço com egress policy — ambos fora do escopo
+  sem custo/sem contratação desta etapa. Declarado como lacuna, não como PASS.
+
+## (e) Custódia A/B (mecanismo, sem valores)
+- Mecanismo candidato: secret bindings do administrador (Render env secrets + Cloudflare
+  secrets), referências por nome no código, leitura só no momento da chamada, nunca em
+  repo/log/recibo; identidades CC524 dedicadas A/B exclusivas.
+- Lacunas: custodiante institucional não confirmado nem aceitou formalmente; exclusividade
+  CC524 e ausência de acesso não autorizado não comprovadas. Durabilidade do anti-replay
+  endereçada em código pelo DO SQLite (seção f), ainda não implantada/provada no runtime.
+
+## (f) Durabilidade do anti-replay — Durable Objects + SQLite (delta 2026-12-10)
+- Autoridade de uso único: classe `AntiReplayDO` (binding `ANTI_REPLAY`, migration
+  `new_sqlite_classes` no `wrangler.toml`), instância única global
+  (`idFromName("agencia-hml-524-anti-replay")`), single-threaded por id.
+- Tabela SQLite `consumed_jti(jti TEXT PRIMARY KEY, exp INTEGER, consumed_at INTEGER)`
+  + índice em `exp`. Consumo atômico antes do upstream: `INSERT OR IGNORE` dentro de
+  `transactionSync` quando disponível; `rowsWritten=1` vence, `0` = replay (401).
+  Reutilização rejeitada mesmo após reinício de isolate/objeto (SQLite persistente do DO).
+- Limpeza: deleta `exp <= agora-3600` a cada consumo (retenção de 1h após expiração,
+  além da janela de intenção de 120s) e via `alarm()` opcional.
+- KV **não** é usado como autoridade (consistência eventual). Sem binding ou erro do DO:
+  fail-closed 503, upstream não chamado. Health expõe `anti_replay_configured`.
+- Plano gratuito: SQLite-backed é o backend DO suportado no Workers Free (documentação
+  Cloudflare); limites do plano (requests/duração/storage diários) seguem aplicáveis e
+  não foram exercitados — candidata **não implantada**, sem deploy nem custo nesta etapa.
+- Limite residual: durabilidade comprovada só por testes Node com mock DO/SQLite
+  (concorrência e reinício simulados); prova real exige deploy aprovado e teste no
+  runtime Cloudflare. Store do executor Render (filesystem efêmero) segue lacuna separada;
+  a autoridade de uso único passa a ser o DO do gateway.
+
+## Conclusão
+Candidata elegível para aceite técnico do VKB e revisão Cyber **como código**; não
+elegível para despacho autenticado até: aceites, publicação aprovada (incl. DO SQLite),
+custódia formal e fronteira externa de egress ou aceitação expressa da limitação.
+NO-GO Auth live/Stage3/smoke/produção preservado.
