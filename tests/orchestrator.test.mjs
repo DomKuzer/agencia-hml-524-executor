@@ -89,7 +89,7 @@ async function issueIntentions({ mission = "missao-1", authorization = "auth-1",
 }
 
 // Upstream HML ficticio fiel ao contrato canonico.
-function makeUpstream({ crossCount = 0, failLoginNetwork = false, unexpectedRefresh = false } = {}) {
+function makeUpstream({ crossCount = 0, failLoginNetwork = false, unexpectedRefresh = false, authUserDenied = false, loseLoginResponse = false } = {}) {
   const sessions = new Map(); let seq = 0; const calls = [];
   const jwt = (u) => {
     const now = Math.floor(Date.now() / 1000);
@@ -109,6 +109,7 @@ function makeUpstream({ crossCount = 0, failLoginNetwork = false, unexpectedRefr
       if (!user || body.password !== user.password) return Response.json({ error: "invalid" }, { status: 400 });
       const access = jwt(user), refresh = `refresh-${user.label}-${seq}`;
       sessions.set(access, { user, refresh, open: true });
+      if (loseLoginResponse) throw Error("synthetic lost response after session created");
       return Response.json({ access_token: access, refresh_token: refresh,
         user: { id: user.userId, email: user.email } });
     }
@@ -120,7 +121,7 @@ function makeUpstream({ crossCount = 0, failLoginNetwork = false, unexpectedRefr
       return Response.json({ access_token: "novo" });
     }
     if (u.pathname === "/auth/v1/user")
-      return sess ? Response.json({ id: sess.user.userId, email: sess.user.email })
+      return sess && !authUserDenied ? Response.json({ id: sess.user.userId, email: sess.user.email })
                   : Response.json({}, { status: 401 });
     if (u.pathname === "/auth/v1/logout") {
       if (sess) sess.open = false;
@@ -151,7 +152,7 @@ function makeGateway(upstream, backing = {}) {
     CC524_SANDBOX_ID: "sbx-teste", CC524_EXEC_ID: "exec-teste",
     CC524_USER_A_ID: A.userId, CC524_USER_B_ID: B.userId, RECONCILE_PUBLIC_KEY_JWK:reconcileAuth.pub };
   gwEnv.ANTI_REPLAY = mockNamespace(AntiReplayDO, backing,
-    { RECONCILE_PUBLIC_KEY_JWK: reconcileAuth.pub });
+    { RECONCILE_PUBLIC_KEY_JWK: reconcileAuth.pub, CC524_USER_A_ID:A.userId, CC524_USER_B_ID:B.userId });
   return { backing, gwEnv,
     fetch: (url, init) => handle(new Request(url, init), gwEnv, upstream.fetch) };
 }
@@ -238,7 +239,9 @@ const run = async (intentions, gatewayFetch, extraEnv = {}) => runMission({
     sandbox_id: SANDBOX, exec_id: EXEC, action: "A_PASSWORD_LOGIN",
     jti:row.jti,intention_digest:row.intention_digest,
     provider_correlation: "provider-log-123", observed_state: "session_not_created",
-    ts: Math.floor(Date.now() / 1000) };
+    effect_at:row.created_at, observed_at:Math.floor(Date.now()/1000),
+    session_resolution:{identity:"A",user_id:A.userId,session_id:null,
+      scope:"all_sessions_related_to_fixture_run",observed_state:"session_not_created"} };
   const comCorr = await stub.fetch("https://anti-replay.internal/reconcile", { method: "POST",
     body: JSON.stringify({ authorization_id: "auth-1", mission_id: "m-incerto",
       action: "A_PASSWORD_LOGIN", evidence_signed: ev,
@@ -388,4 +391,96 @@ console.log("orchestrator: regressoes OK");
  assert.equal(good.status,200);
  assert.equal((await good.json()).receipt_envelope,row.receipt_envelope);
  console.log("independent signed read is bound to exact claim");
+}
+
+// Final closure regressions (VKB 7620663327 / Cyber 7639076765).
+// The provider evidence below is a signed fixture, not a real provider assertion.
+async function closureEvidence(gw, row, sr, patch={}, now=Math.floor(Date.now()/1000)) {
+ const ev={authorization_id:row.authorization_id,mission_id:row.mission_id,run_id:row.run_id,
+  sandbox_id:row.sandbox_id,exec_id:row.exec_id,action:row.action,jti:row.jti,intention_digest:row.intention_digest,
+  provider_correlation:"synthetic-provider-record",observed_state:sr?.observed_state??"unknown",
+  effect_at:row.created_at,observed_at:now,session_resolution:sr,...patch};
+ return gw.gwEnv.ANTI_REPLAY.get("test").fetch("https://anti-replay.internal/reconcile",{method:"POST",
+  body:JSON.stringify({authorization_id:row.authorization_id,mission_id:row.mission_id,action:row.action,
+    agora:now,evidence_signed:ev,evidence_signature:await signEd25519(reconcileAuth.priv,ev)})});
+}
+{
+ const mission="closure-lost-login",up=makeUpstream({loseLoginResponse:true}),gw=makeGateway(up);
+ await assert.rejects(run(await issueIntentions({mission}),gw.fetch));
+ const row=[...gw.backing.claims.values()][0];
+ const state=()=>gw.backing.reservations.get(mission);
+ assert.equal(row.state,"uncertain"); assert.equal(gw.backing.sessions.size,0);
+ assert.equal(state().terminal,"reconciliation_required");
+ const sr={identity:"A",user_id:A.userId,session_id:null,scope:"all_sessions_related_to_fixture_run",
+   observed_state:"all_related_sessions_closed"};
+ assert.equal((await closureEvidence(gw,row,null)).status,400);
+ assert.equal((await closureEvidence(gw,row,{...sr,observed_state:"unknown"})).status,400);
+ assert.equal((await closureEvidence(gw,row,{...sr,user_id:B.userId})).status,409);
+ assert.equal(state().terminal,"reconciliation_required");
+ const now=row.exp+120;
+ assert.equal((await closureEvidence(gw,row,sr,{effect_at:now},now)).status,400);
+ assert.equal((await closureEvidence(gw,row,sr,{observed_at:now-90000},now)).status,400);
+ assert.equal((await closureEvidence(gw,row,sr,{},now)).status,200);
+ assert.equal(state().terminal,"failed_closed");assert.equal(state().blocked,1);
+ const closed=gw.backing.claims.get(row.claim_key);assert.equal(closed.state,"reconciled");
+ assert.equal(JSON.parse(closed.evidence).observed_at,now);assert.ok(closed.evidence_signature);
+ assert.equal(closed.receipt_envelope,row.receipt_envelope);
+ const calls=up.calls.length;
+ await assert.rejects(run(await issueIntentions({mission,authorization:"new-auth",run:"new-run"}),gw.fetch));
+ assert.equal(up.calls.length,calls);
+ console.log("lost login: no local row is not closure; conclusive later proof closes without reactivation");
+}
+for(const legacy of [false,true]) {
+ const mission="closure-auth-user-denied",up=makeUpstream({authUserDenied:true}),gw=makeGateway(up);
+ await assert.rejects(run(await issueIntentions({mission}),gw.fetch));
+ const row=[...gw.backing.claims.values()].find(r=>r.action==="A_AUTH_USER");
+ const session=[...gw.backing.sessions.values()][0];
+ assert.equal(row.state,"uncertain");assert.equal(session.state,"pending");
+ assert.equal(gw.backing.reservations.get(mission).terminal,"reconciliation_required");
+ assert.ok(!up.calls.some(c=>c.includes("/logout")));
+ const sr={identity:"A",user_id:A.userId,session_id:session.session_id,
+   scope:"all_sessions_related_to_fixture_run",observed_state:"all_related_sessions_closed"};
+ assert.equal((await closureEvidence(gw,row,{...sr,session_id:null})).status,409);
+ assert.equal((await closureEvidence(gw,row,{...sr,observed_state:"session_not_created"})).status,409);
+ assert.equal(gw.backing.reservations.get(mission).terminal,"reconciliation_required");
+ // Model previous candidate's completed-ineligible AUTH_USER as well.
+ if(legacy)gw.backing.db.prepare("UPDATE mission_claims SET state='completed' WHERE claim_key=?").run(row.claim_key);
+ assert.equal((await closureEvidence(gw,row,sr,{},row.exp+120)).status,200);
+ assert.equal([...gw.backing.sessions.values()][0].state,"closed");
+ assert.equal(gw.backing.reservations.get(mission).terminal,"failed_closed");
+ assert.equal(gw.backing.reservations.get(mission).blocked,1);
+ assert.ok(!up.calls.some(c=>c.includes("/logout")));
+ console.log("AUTH_USER non-200: independent closure proof only; legacy="+legacy);
+}
+
+{
+ // Model an orphaned consumed login without a local session row, using
+ // historical synthetic timestamps so the public reconciliation path is tested.
+ const mission="closure-consumed-orphan",up=makeUpstream({loseLoginResponse:true}),gw=makeGateway(up);
+ await assert.rejects(run(await issueIntentions({mission}),gw.fetch));
+ const db=gw.backing.db, original=[...gw.backing.claims.values()][0], now=Math.floor(Date.now()/1000);
+ db.prepare("UPDATE mission_claims SET state='consumed',created_at=?,updated_at=?,exp=? WHERE claim_key=?")
+   .run(now-1000,now-1000,now-100,original.claim_key);
+ db.prepare("UPDATE mission_reservations SET expires_at=? WHERE mission_id=?").run(now-100,mission);
+ const row=gw.backing.claims.get(original.claim_key);
+ const sr={identity:"A",user_id:A.userId,session_id:null,scope:"all_sessions_related_to_fixture_run",
+   observed_state:"all_related_sessions_closed"};
+ assert.equal((await closureEvidence(gw,row,sr,{observed_at:row.exp},now)).status,400);
+ const ev={authorization_id:row.authorization_id,mission_id:row.mission_id,run_id:row.run_id,
+  sandbox_id:row.sandbox_id,exec_id:row.exec_id,action:row.action,jti:row.jti,intention_digest:row.intention_digest,
+  provider_correlation:"synthetic-post-expiry-provider-record",observed_state:sr.observed_state,
+  effect_at:row.created_at,observed_at:now,session_resolution:sr};
+ const p={aud:GATEWAY_URL,operation:"/__agencia_reconcile",authorization_id:row.authorization_id,mission_id:row.mission_id,
+  action:row.action,run_id:row.run_id,sandbox_id:row.sandbox_id,exec_id:row.exec_id,jti:row.jti,intention_digest:row.intention_digest,
+  iat:now,exp:now+60,evidence:ev,evidence_signature:await signEd25519(reconcileAuth.priv,ev)};
+ const reconcile=async(payload)=>gw.fetch(GATEWAY_URL+"/__agencia_reconcile",{method:"POST",
+  body:JSON.stringify({payload,signature:await signEd25519(reconcileAuth.priv,payload)})});
+ assert.equal((await reconcile({...p,evidence_signature:"invalid"})).status,400);
+ assert.equal((await reconcile(p)).status,200);
+ assert.equal(gw.backing.reservations.get(mission).terminal,"failed_closed");
+ assert.equal((await reconcile(p)).status,409);
+ const calls=up.calls.length;
+ await assert.rejects(run(await issueIntentions({mission,authorization:"fresh-auth",run:"fresh-run"}),gw.fetch));
+ assert.equal(up.calls.length,calls);
+ console.log("orphan consumed login: early observation rejected; signed post-expiry gateway reconciliation succeeds once");
 }

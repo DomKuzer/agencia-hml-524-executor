@@ -138,6 +138,7 @@ export class AntiReplayDO {
     try { return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(run) : { conflict: true }; }
     catch { return { claimed: false, conflict: true }; }
   }
+  // Reconciliation is evidence-only, never a new execution authorization.
   transition({ authorization_id, mission_id, action, from, to, agora, provider_correlation = null,
       evidence = null, evidence_signature = null, receipt_envelope = null, receipt_signature = null, sandbox_id = null, exec_id = null, eligible = false, session_resolution = null }) {
     const key = `${authorization_id}\n${mission_id}\n${action}`;
@@ -145,13 +146,35 @@ export class AntiReplayDO {
     const reservation = this.sql.exec("SELECT * FROM mission_reservations WHERE mission_id = ?", mission_id).toArray()[0];
     if (!reservation || reservation.authorization_id !== authorization_id) return { updated: false };
     if(to==="completed"&&(!receipt_envelope||!receipt_signature))return {updated:false};
-    if(session_resolution){
-      const sr=session_resolution;
-      const found=this.sql.exec("SELECT * FROM sessions WHERE mission_id=? AND authorization_id=? AND identity=? AND user_id=? AND session_id=?",
-        mission_id,authorization_id,sr.identity,sr.user_id,sr.session_id).toArray()[0];
-      if(!found || sr.identity!==action[0] || !["pending","uncertain","logout_pending","refresh_pending"].includes(found.state) ||
-          sr.observed_state!=="all_related_sessions_closed")return {updated:false};
-    }
+    const sessionAction = /^(A|B)_(PASSWORD_LOGIN|AUTH_USER|LOCAL_LOGOUT|CLEANUP_LOGOUT|REFRESH_AFTER_LOCAL_LOGOUT)$/.test(action);
+    let resolvedRow = null;
+    if (to === "reconciled") {
+      const claim = this.stateOf({authorization_id,mission_id,action});
+      if (!claim || !from.includes(claim.state)) return {updated:false};
+      if (sessionAction) {
+        const sr = session_resolution;
+        const identity = action[0];
+        const expectedUser = this.env?.[`CC524_USER_${identity}_ID`];
+        if (!sr || !expectedUser || sr.identity !== identity || sr.user_id !== expectedUser ||
+            sr.scope !== "all_sessions_related_to_fixture_run") return {updated:false};
+        const found = this.sql.exec("SELECT * FROM sessions WHERE mission_id=? AND authorization_id=? AND identity=?",
+          mission_id,authorization_id,identity).toArray()[0];
+        if (found) {
+          if (found.user_id !== sr.user_id || found.session_id !== sr.session_id ||
+              !["pending","uncertain","logout_pending","refresh_pending","open","closed"].includes(found.state) ||
+              sr.observed_state !== "all_related_sessions_closed") return {updated:false};
+          resolvedRow = found;
+        } else if (!action.endsWith("_PASSWORD_LOGIN") || sr.session_id !== null ||
+                   !["session_not_created","all_related_sessions_closed"].includes(sr.observed_state)) {
+          return {updated:false};
+        }
+        // Only repair a legacy completed-but-ineligible claim when blocked and
+        // the corresponding unresolved session (or missing login row) exists.
+        if (claim.state === "completed" && (!reservation.blocked ||
+            !(action.endsWith("_AUTH_USER") && found?.state === "pending" ||
+              action.endsWith("_PASSWORD_LOGIN") && !found))) return {updated:false};
+      } else if (session_resolution || claim.state === "completed") return {updated:false};
+    } else if (session_resolution) return {updated:false};
     const cur = this.sql.exec(
       `UPDATE mission_claims SET state = ?, updated_at = ?,
          provider_correlation = COALESCE(?, provider_correlation), evidence = COALESCE(?, evidence), evidence_signature = COALESCE(?, evidence_signature),
@@ -163,10 +186,9 @@ export class AntiReplayDO {
       sandbox_id, exec_id, key, ...from);
     const rows = cur.toArray ? cur.toArray() : [];
     if (rows.length === 1) {
-      if(session_resolution){
-        const sr=session_resolution;
+      if (resolvedRow) {
         this.sql.exec("UPDATE sessions SET state='closed',updated_at=? WHERE mission_id=? AND authorization_id=? AND identity=? AND user_id=? AND session_id=?",
-          agora,mission_id,authorization_id,sr.identity,sr.user_id,sr.session_id);
+          agora,mission_id,authorization_id,resolvedRow.identity,resolvedRow.user_id,resolvedRow.session_id);
       }
       const actions = JSON.parse(reservation.actions_json), idx = actions.indexOf(action);
       const advance = to === "completed" && eligible && idx === reservation.next_idx && !reservation.blocked;
@@ -174,7 +196,23 @@ export class AntiReplayDO {
       const blocked = reservation.blocked || to !== "completed" || !eligible;
       const sessions = this.sql.exec("SELECT * FROM sessions WHERE mission_id = ? AND authorization_id = ?", mission_id, authorization_id).toArray();
       const unsettled = sessions.some(s => s.state !== "closed") ||
-        actions.some(a => ["consumed","uncertain"].includes(this.stateOf({ authorization_id, mission_id, action: a })?.state));
+        actions.some(a => {
+          const claim = this.stateOf({authorization_id,mission_id,action:a});
+          if (!claim) return false;
+          if (["consumed","uncertain"].includes(claim.state)) return true;
+          // No local row is NOT proof of no provider session. A login with
+          // no row can be settled only by a conclusive signed reconciliation.
+          if (a.endsWith("_PASSWORD_LOGIN") && !sessions.some(s=>s.identity===a[0])) {
+            if (claim.state !== "reconciled" || !claim.evidence_signature) return true;
+            try {
+              const ev=JSON.parse(claim.evidence), sr=ev.session_resolution;
+              return !sr || sr.identity!==a[0] || sr.scope!=="all_sessions_related_to_fixture_run" ||
+                sr.session_id!==null || !["session_not_created","all_related_sessions_closed"].includes(sr.observed_state) ||
+                ev.observed_state!==sr.observed_state;
+            } catch { return true; }
+          }
+          return false;
+        });
       const allNormal = actions.slice(next).every(a => a.endsWith("_CLEANUP_LOGOUT"));
       const terminal = blocked ? (unsettled ? "reconciliation_required" : "failed_closed") :
         allNormal && sessions.length === 2 && !unsettled ? "completed" : "active";
@@ -227,7 +265,7 @@ export class AntiReplayDO {
   stateOf({ authorization_id, mission_id, action }) {
     const key = `${authorization_id}\n${mission_id}\n${action}`;
     const cur = this.sql.exec(
-      "SELECT state, provider_correlation, evidence, evidence_signature, receipt_envelope, receipt_signature, sandbox_id, exec_id, run_id, jti, intention_digest, exp, created_at FROM mission_claims WHERE claim_key = ?", key);
+      "SELECT state, provider_correlation, evidence, evidence_signature, receipt_envelope, receipt_signature, sandbox_id, exec_id, run_id, jti, intention_digest, exp, created_at, updated_at FROM mission_claims WHERE claim_key = ?", key);
     const rows = cur.toArray ? cur.toArray() : [];
     return rows[0] ?? null;
   }
@@ -274,21 +312,28 @@ export class AntiReplayDO {
     if (url.pathname === "/reconcile") {
       const ev = d.evidence_signed;
       const cur0 = this.stateOf(d);
-      if (!ev || typeof ev.provider_correlation !== "string" || !ev.provider_correlation
-          || typeof ev.observed_state !== "string" || !Number.isInteger(ev.ts)
-          || Math.abs(agora - ev.ts) > 86400
+      const sessionAction = /^(A|B)_(PASSWORD_LOGIN|AUTH_USER|LOCAL_LOGOUT|CLEANUP_LOGOUT|REFRESH_AFTER_LOCAL_LOGOUT)$/.test(d.action);
+      if (!ev || typeof ev.provider_correlation !== "string" || !ev.provider_correlation.trim() ||
+          ev.provider_correlation.length > 512 ||
+          !Number.isInteger(ev.effect_at) || !Number.isInteger(ev.observed_at) ||
+          ev.observed_at < ev.effect_at || ev.observed_at > agora + 30 || agora - ev.observed_at > 86400 ||
+          (sessionAction ? (!ev.session_resolution || ev.observed_state !== ev.session_resolution.observed_state ||
+            !["session_not_created","all_related_sessions_closed"].includes(ev.observed_state)) :
+            (ev.session_resolution != null || !["no_effect_observed","effect_observed"].includes(ev.observed_state)))
           || ev.authorization_id !== d.authorization_id || ev.mission_id !== d.mission_id
           || ev.action !== d.action || typeof ev.run_id !== "string"
           || typeof ev.sandbox_id !== "string" || typeof ev.exec_id !== "string"
           || !cur0 || cur0.run_id !== ev.run_id || cur0.sandbox_id !== ev.sandbox_id
           || cur0.exec_id !== ev.exec_id || cur0.jti !== ev.jti || cur0.intention_digest !== ev.intention_digest
-          || ev.ts < cur0.created_at - 30 || ev.ts > cur0.exp + 30
+          || ev.effect_at < cur0.created_at - 30 || ev.effect_at > cur0.exp + 30
+          || ev.observed_at < cur0.updated_at
+          || (cur0.state === "consumed" && (agora <= cur0.exp + 30 || ev.observed_at <= cur0.exp + 30))
           || JSON.stringify(ev).length > 8192
           || typeof d.evidence_signature !== "string"
           || !this.env?.RECONCILE_PUBLIC_KEY_JWK
           || !(await verifyEd25519(this.env.RECONCILE_PUBLIC_KEY_JWK, ev, d.evidence_signature)))
         return Response.json({ error: "evidencia_reconciliacao_invalida" }, { status: 400 });
-      const r = this.transition({ ...d, from: ["uncertain", "consumed"], to: "reconciled", agora,
+      const r = this.transition({ ...d, from: ["uncertain", "consumed", "completed"], to: "reconciled", agora,
         provider_correlation: ev.provider_correlation,
         evidence: JSON.stringify(ev), evidence_signature: d.evidence_signature,
         session_resolution: ev.session_resolution ?? null });
@@ -695,9 +740,14 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
         sessaoOk = reg?.status === 200;
       }
     } catch { sessaoOk = false; }
-  } else if (intencao.action.endsWith("_AUTH_USER") && resp.status === 200) {
-    sessaoOk = json?.id === v.sessionBinding?.user_id &&
+  } else if (ehLoginResp) {
+    // A non-success response alone is not provider proof of non-creation.
+    sessaoOk = false;
+  } else if (intencao.action.endsWith("_AUTH_USER")) {
+    sessaoOk = resp.status === 200 && json?.id === v.sessionBinding?.user_id &&
       json?.email === `cc524-session-fixture-${intencao.identity.toLowerCase()}@hml.invalid` && await moveSession("open");
+    // Keep unverified session pending; the independent signed reconciliation
+    // can settle it. Do not execute a logout using an unverified identity.
   } else if (ehLogoutResp) {
     sessaoOk = resp.status === 204 && await moveSession("closed");
     if (!sessaoOk) await moveSession("uncertain");
