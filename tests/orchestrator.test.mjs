@@ -89,7 +89,7 @@ async function issueIntentions({ mission = "missao-1", authorization = "auth-1",
 }
 
 // Upstream HML ficticio fiel ao contrato canonico.
-function makeUpstream({ crossCount = 0, failLoginNetwork = false } = {}) {
+function makeUpstream({ crossCount = 0, failLoginNetwork = false, unexpectedRefresh = false } = {}) {
   const sessions = new Map(); let seq = 0; const calls = [];
   const jwt = (u) => {
     const now = Math.floor(Date.now() / 1000);
@@ -115,6 +115,7 @@ function makeUpstream({ crossCount = 0, failLoginNetwork = false } = {}) {
     if (u.pathname === "/auth/v1/token" && u.searchParams.get("grant_type") === "refresh_token") {
       const body = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body));
       const s = [...sessions.values()].find((x) => x.refresh === body.refresh_token);
+      if(unexpectedRefresh)return Response.json({access_token:"fictional-new-token",refresh_token:"fictional-new-refresh"});
       if (!s || !s.open) return Response.json({ error_code: "refresh_token_not_found" }, { status: 400 });
       return Response.json({ access_token: "novo" });
     }
@@ -148,7 +149,7 @@ function makeGateway(upstream, backing = {}) {
     CC524_TRUSTED_CONFIG_DIGEST: cfgDigest, CC524_PUBLISHABLE_KEY: env.KCHAT_NEXT_HML_PUBLISHABLE_KEY,
     CALLER_PUBLIC_KEY_JWK: callerAuth.pub, CC524_CALLER_ID: "custodian-caller-1",
     CC524_SANDBOX_ID: "sbx-teste", CC524_EXEC_ID: "exec-teste",
-    CC524_USER_A_ID: A.userId, CC524_USER_B_ID: B.userId };
+    CC524_USER_A_ID: A.userId, CC524_USER_B_ID: B.userId, RECONCILE_PUBLIC_KEY_JWK:reconcileAuth.pub };
   gwEnv.ANTI_REPLAY = mockNamespace(AntiReplayDO, backing,
     { RECONCILE_PUBLIC_KEY_JWK: reconcileAuth.pub });
   return { backing, gwEnv,
@@ -190,7 +191,7 @@ const run = async (intentions, gatewayFetch, extraEnv = {}) => runMission({
   await run(await issueIntentions({ mission: "missao-repete" }), gw.fetch);
   const callsAntes = upstream.calls.length;
   await assert.rejects(run(await issueIntentions({ mission: "missao-repete" }), gw.fetch),
-    /EFFECT_UNCERTAIN_A_PASSWORD_LOGIN|RECEIPT|LOGIN/);
+    /MISSION_RESERVATION_BLOCKED/);
   assert.equal(upstream.calls.length, callsAntes); // upstream nao chamado na repeticao
   console.log("repeticao missao JTI novo bloqueada OK");
 }
@@ -235,6 +236,7 @@ const run = async (intentions, gatewayFetch, extraEnv = {}) => runMission({
   assert.equal(semCorr.status, 400);
   const ev = { authorization_id: "auth-1", mission_id: "m-incerto", run_id: RUN,
     sandbox_id: SANDBOX, exec_id: EXEC, action: "A_PASSWORD_LOGIN",
+    jti:row.jti,intention_digest:row.intention_digest,
     provider_correlation: "provider-log-123", observed_state: "session_not_created",
     ts: Math.floor(Date.now() / 1000) };
   const comCorr = await stub.fetch("https://anti-replay.internal/reconcile", { method: "POST",
@@ -242,7 +244,7 @@ const run = async (intentions, gatewayFetch, extraEnv = {}) => runMission({
       action: "A_PASSWORD_LOGIN", evidence_signed: ev,
       evidence_signature: await signEd25519(reconcileAuth.priv, ev) }) });
   assert.equal(comCorr.status, 200);
-  assert.equal(row.state, "reconciled");
+  assert.equal(gw.backing.claims.get(row.claim_key).state, "reconciled");
   // mesmo reconciliado, retry da missao continua bloqueado (sem retry cego)
   const upstream2 = makeUpstream(); const gw2 = makeGateway(upstream2, gw.backing);
   await assert.rejects(run(await issueIntentions({ mission: "m-incerto" }), gw2.fetch));
@@ -254,7 +256,9 @@ const run = async (intentions, gatewayFetch, extraEnv = {}) => runMission({
   const gw = makeGateway(makeUpstream({ crossCount: 1 }));
   await assert.rejects(run(await issueIntentions({ mission: "m-cruzada" }), gw.fetch),
     /CROSS_TENANT_DENIAL_NOT_PROVEN/);
-  console.log("fixture cruzada OK");
+  assert.equal([...gw.backing.sessions.values()].filter(s=>s.state!=="closed").length,0);
+  assert.equal([...gw.backing.claims.values()].filter(c=>c.action.endsWith("_CLEANUP_LOGOUT")&&c.state==="completed").length,2);
+  console.log("fixture cruzada + cleanup A/B OK");
 }
 // 7. Fora do dominio custodiante / sem intencoes: fail-closed.
 {
@@ -332,4 +336,56 @@ console.log("orchestrator: regressoes OK");
   assert.equal(comAssinatura.status, 200);
   assert.equal(comAssinatura.dados.sandbox_id, SANDBOX);
   console.log("server invocacao assinada OK");
+}
+
+// Directed regressions for final residual. Fixtures only.
+{
+ const up=makeUpstream(), gw=makeGateway(up), intentions=await issueIntentions({mission:"same-invocation"});
+ const results=await Promise.allSettled([run(intentions,gw.fetch),run(intentions,gw.fetch)]);
+ assert.equal(results.filter(x=>x.status==="fulfilled").length,1);
+ assert.equal(up.calls.length,19);
+ assert.equal(gw.backing.reservations.get("same-invocation").terminal,"completed");
+ console.log("same signed reservation: exactly one execution");
+}
+{
+ const gw=makeGateway(makeUpstream({unexpectedRefresh:true}));
+ let err;try{await run(await issueIntentions({mission:"refresh-accepted"}),gw.fetch)}catch(e){err=e;}
+ assert.ok(err);
+ const row=[...gw.backing.claims.values()].find(r=>r.action==="A_REFRESH_AFTER_LOCAL_LOGOUT");
+ assert.equal(row.state,"uncertain");
+ assert.equal([...gw.backing.sessions.values()].find(s=>s.identity==="A").state,"uncertain");
+ assert.equal([...gw.backing.sessions.values()].find(s=>s.identity==="B").state,"closed");
+ assert.equal(gw.backing.reservations.get("refresh-accepted").blocked,1);
+ assert.ok(!JSON.stringify(err.receipts).includes("fictional-new-token"));
+ console.log("body-only unexpected refresh: blocked and receipt preserved");
+}
+{
+ const gw=makeGateway(makeUpstream());
+ const ns=gw.gwEnv.ANTI_REPLAY, orig=ns.get;
+ ns.get=()=>{const stub=orig();return {fetch:async(url,init)=>{
+   if(String(url).endsWith("/transition")){await stub.fetch(url,init);return new Response(null,{status:503});}
+   if(String(url).endsWith("/state"))return new Response(null,{status:503});
+   return stub.fetch(url,init);
+ }}};
+ let err;try{await run(await issueIntentions({mission:"lost-confirm"}),gw.fetch)}catch(e){err=e;}
+ assert.ok(err?.receipts?.some(r=>r.original&&r.failure?.proof.persistence==="indeterminate"));
+ assert.ok(gw.backing.claims.size===1);
+ console.log("lost confirmation and unavailable readback: both signed receipts preserved");
+}
+
+// Independent evidence read: wrong claim or signature never returns receipt.
+{
+ const gw=makeGateway(makeUpstream()),mission="read-evidence";
+ await run(await issueIntentions({mission}),gw.fetch);
+ const row=[...gw.backing.claims.values()][0],now=Math.floor(Date.now()/1000);
+ const p={aud:GATEWAY_URL,operation:"/__agencia_evidence",authorization_id:row.authorization_id,mission_id:row.mission_id,
+  action:row.action,run_id:row.run_id,sandbox_id:row.sandbox_id,exec_id:row.exec_id,jti:row.jti,intention_digest:row.intention_digest,iat:now,exp:now+60};
+ const read=async(payload,signature)=>gw.fetch(GATEWAY_URL+"/__agencia_evidence",{method:"POST",body:JSON.stringify({payload,signature})});
+ assert.equal((await read(p,"invalid")).status,401);
+ const wrong={...p,jti:"wrong"};
+ assert.equal((await read(wrong,await signEd25519(reconcileAuth.priv,wrong))).status,404);
+ const good=await read(p,await signEd25519(reconcileAuth.priv,p));
+ assert.equal(good.status,200);
+ assert.equal((await good.json()).receipt_envelope,row.receipt_envelope);
+ console.log("independent signed read is bound to exact claim");
 }

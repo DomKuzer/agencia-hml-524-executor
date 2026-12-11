@@ -50,6 +50,7 @@ export function makeHandler({ env = process.env, gatewayFetch } = {}) {
           records: out.records, receipts: out.receipts, unused_intentions: out.unused_intentions });
       } catch (e) { return send(409, { error: String(e.message || e).slice(0, 128),
           mission_id: e.mission_id ?? null, authorization_id: e.authorization_id ?? null,
+          run_id:e.run_id??null,sandbox_id:e.sandbox_id??null,exec_id:e.exec_id??null,
           records: e.records ?? [], receipts: e.receipts ?? [] }); }
     }
     return send(404, { error: "rota_invalida" });

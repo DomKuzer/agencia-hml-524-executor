@@ -168,3 +168,10 @@ NO-GO Auth live/Stage3/smoke/produção preservado.
   invocacao assinada, alem das anteriores. Limitacoes: nao implantado, DO
   com mock fiel ao SQL, gateway ainda sob conta da agencia, custodiante/
   egress independente e aceites pendentes; NO-GO operacional.
+
+## (i) Xodó GPT — delta posterior a 20a8e49d
+Base: 20a8e49d8918581614301b5dad6116d8c2bf0ea5; pareceres 7607987322/7607976006. Candidato de contingência, sem deploy. Novo schema SQLite exige ambiente novo/migração revisada antes de uso; não aplicar em runtime existente sem autorização. Estado exclusivo, binding e recibos separados; leitura/reconciliação requer chave pública independente RECONCILE_PUBLIC_KEY_JWK no gateway e DO. Regressões Node 22 com SQLite em memória e chaves fictícias: tests/final-delta-state.test.mjs e tests/orchestrator.test.mjs. Suite worker antiga usa sessões entre missões, mantida como histórico e não válida para o contrato novo; substituída para este delta pelos testes dirigidos. Não declarar PASS integrado antes da execução. Sem aceite operacional.
+
+A suite final não foi executada no runtime Cloudflare; requer execução Node 22. A reconciliação assinada pode registrar fechamento comprovado pelo provedor de sessões relacionadas, sem realizar revogação nem repetir efeito. O esquema candidato não deve ser instalado sobre DO legado sem migração aprovada.
+
+Regressão adicional preparada: leitura independente assinada e vinculada ao claim. CI de contingência exclusivamente sintética, restrita à branch contingency/xodo-gpt-524, sem deploy, secrets ou serviços externos do KAIZEN. Resultado de CI depende de GitHub Actions habilitado no fork; não equivale a homologação operacional.

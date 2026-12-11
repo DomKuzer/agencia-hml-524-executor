@@ -1,0 +1,26 @@
+name: CC524 contingency synthetic tests
+on:
+  push:
+    branches:
+      - contingency/xodo-gpt-524
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    if: github.ref == 'refs/heads/contingency/xodo-gpt-524'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify manifest
+        run: sha256sum -c MANIFESTO.sha256
+      - name: State and SQL regression
+        run: node --experimental-sqlite tests/final-delta-state.test.mjs
+      - name: Integrated synthetic regression
+        run: node --experimental-sqlite tests/orchestrator.test.mjs

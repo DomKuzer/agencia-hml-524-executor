@@ -4,7 +4,7 @@
 // assinado por autoridade de recibo distinta (chave privada so neste dominio),
 // corpo Auth nunca entra em recibo/log. Sem chave/binding: fail-closed antes do upstream.
 import { GATEWAY_URL, b64urlJson, canonicalJson, parseB64urlJson, requestDigest, sha256Hex,
-  signEd25519, validateIntentionSchema, validateReservationSchema, verifyEd25519 } from "../authority.mjs";
+  signEd25519, validateIntentionSchema, validateReservationSchema, verifyEd25519, eligibleOutcome } from "../authority.mjs";
 
 const HOST = "jdwddzodccebgaskzpnd.supabase.co";
 const EXATAS = new Set([
@@ -34,27 +34,31 @@ export class AntiReplayDO {
       action TEXT NOT NULL, jti TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
       exp INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
       provider_correlation TEXT, evidence TEXT, evidence_signature TEXT, receipt_envelope TEXT,
-      receipt_signature TEXT, sandbox_id TEXT, exec_id TEXT, run_id TEXT)`);
+      receipt_signature TEXT, sandbox_id TEXT, exec_id TEXT, run_id TEXT, intention_digest TEXT NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS mission_reservations (
       mission_id TEXT PRIMARY KEY, authorization_id TEXT NOT NULL, run_id TEXT NOT NULL,
       sandbox_id TEXT NOT NULL, exec_id TEXT NOT NULL, plan_digest TEXT NOT NULL,
       config_digest TEXT NOT NULL, revision_sha TEXT NOT NULL, actions_json TEXT NOT NULL,
       descriptors_digest TEXT NOT NULL, next_idx INTEGER NOT NULL, blocked INTEGER NOT NULL,
-      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, terminal TEXT NOT NULL DEFAULT 'active')`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY, refresh_hash TEXT, identity TEXT NOT NULL,
       user_id TEXT NOT NULL, session_id TEXT NOT NULL, sandbox_id TEXT NOT NULL,
       exec_id TEXT NOT NULL, state TEXT NOT NULL, mission_id TEXT, authorization_id TEXT,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS session_refresh_unique ON sessions(refresh_hash)`);
+    this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS session_provider_unique ON sessions(session_id)`);
+    this.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS session_fixture_unique ON sessions(mission_id, authorization_id, identity)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS failure_evidence (claim_key TEXT PRIMARY KEY, envelope TEXT NOT NULL, signature TEXT NOT NULL)`);
   }
   reserve(d) {
     const run = () => {
       const cur = this.sql.exec(
         `INSERT INTO mission_reservations (mission_id, authorization_id, run_id, sandbox_id, exec_id,
-           plan_digest, config_digest, revision_sha, actions_json, descriptors_digest, next_idx, blocked, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?) ON CONFLICT(mission_id) DO NOTHING RETURNING mission_id`,
+           plan_digest, config_digest, revision_sha, actions_json, descriptors_digest, next_idx, blocked, created_at, updated_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?) ON CONFLICT(mission_id) DO NOTHING RETURNING mission_id`,
         d.mission_id, d.authorization_id, d.run_id, d.sandbox_id, d.exec_id, d.plan_digest,
-        d.config_digest, d.revision_sha, JSON.stringify(d.actions), d.descriptors_digest, d.agora, d.agora);
+        d.config_digest, d.revision_sha, JSON.stringify(d.actions), d.descriptors_digest, d.agora, d.agora, d.exp);
       if ((cur.toArray ? cur.toArray() : []).length === 1) return { reserved: true };
       const sel = this.sql.exec("SELECT * FROM mission_reservations WHERE mission_id = ?", d.mission_id);
       const row = (sel.toArray ? sel.toArray() : [])[0];
@@ -63,12 +67,12 @@ export class AntiReplayDO {
         && row.plan_digest === d.plan_digest && row.config_digest === d.config_digest
         && row.revision_sha === d.revision_sha && row.actions_json === JSON.stringify(d.actions)
         && row.descriptors_digest === d.descriptors_digest;
-      return same ? { reserved: true, existing: true } : { reserved: false, conflict: true };
+      return { reserved: false, conflict: true, existing: Boolean(same) };
     };
-    try { return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(run) : run(); }
+    try { return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(run) : { conflict: true }; }
     catch { return { reserved: false, conflict: true }; }
   }
-  claim({ authorization_id, mission_id, run_id, sandbox_id, exec_id, sequence_index, action, jti, exp, agora, plan_digest, config_digest, revision_sha }) {
+  claim({ authorization_id, mission_id, run_id, sandbox_id, exec_id, sequence_index, action, jti, exp, agora, plan_digest, config_digest, revision_sha, intention_digest, session_binding }) {
     const key = `${authorization_id}\n${mission_id}\n${action}`;
     const run = () => {
       const sel = this.sql.exec("SELECT * FROM mission_reservations WHERE mission_id = ?", mission_id);
@@ -81,8 +85,26 @@ export class AntiReplayDO {
       const idx = actions.indexOf(action);
       const cleanup = action.endsWith("_CLEANUP_LOGOUT");
       if (idx < 0 || idx !== sequence_index) return { claimed: false, conflict: true, reason: "sequencia_divergente" };
+      if (res.terminal !== "active" && res.terminal !== "reconciliation_required")
+        return { claimed: false, conflict: true, reason: "missao_terminal" };
+      if (agora >= res.expires_at || exp > res.expires_at || !/^[a-f0-9]{64}$/.test(intention_digest || ""))
+        return { claimed: false, conflict: true, reason: "janela_divergente" };
+      if (actions.some(a => this.stateOf({ authorization_id, mission_id, action: a })?.state === "consumed"))
+        return { claimed: false, conflict: true, reason: "efeito_em_voo" };
+      const refresh = action === "A_REFRESH_AFTER_LOCAL_LOGOUT";
+      const logout = !refresh && action !== "A_ACCESS_AFTER_LOCAL_LOGOUT" && action.endsWith("_LOGOUT");
+      if (!action.endsWith("_PASSWORD_LOGIN")) {
+        const expected = refresh || action === "A_ACCESS_AFTER_LOCAL_LOGOUT" ? "closed" :
+          action.endsWith("_AUTH_USER") ? "pending" : "open";
+        const check = session_binding && this.sessionCheck(session_binding);
+        if (!check?.ok || check.state !== expected || session_binding.identity !== action[0] ||
+          session_binding.mission_id !== mission_id || session_binding.authorization_id !== authorization_id ||
+          session_binding.run_id !== run_id || session_binding.sandbox_id !== sandbox_id || session_binding.exec_id !== exec_id ||
+          session_binding.kind !== (refresh?"refresh":"token"))
+          return { claimed:false, conflict:true, reason:"sessao_nao_elegivel" };
+      }
       if (res.blocked && !cleanup) return { claimed: false, conflict: true, reason: "missao_bloqueada" };
-      if (idx !== res.next_idx && !(cleanup && idx > res.next_idx))
+      if (idx !== res.next_idx && !(cleanup && idx >= res.next_idx))
         return { claimed: false, conflict: true, reason: "fora_de_sequencia" };
       const auth = this.sql.exec(
         `INSERT INTO mission_authorizations (authorization_id, mission_id, plan_digest, config_digest, revision_sha, created_at)
@@ -98,22 +120,38 @@ export class AntiReplayDO {
           return { claimed: false, conflict: true };
       }
       const cur = this.sql.exec(
-        `INSERT INTO mission_claims (claim_key, authorization_id, mission_id, action, jti, state, exp, created_at, updated_at, sandbox_id, exec_id, run_id)
-         VALUES (?, ?, ?, ?, ?, 'consumed', ?, ?, ?, ?, ?, ?)
+        `INSERT INTO mission_claims (claim_key, authorization_id, mission_id, action, jti, state, exp, created_at, updated_at, sandbox_id, exec_id, run_id, intention_digest)
+         VALUES (?, ?, ?, ?, ?, 'consumed', ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(claim_key) DO NOTHING RETURNING claim_key, state`,
-        key, authorization_id, mission_id, action, jti, exp, agora, agora, sandbox_id, exec_id, run_id);
+        key, authorization_id, mission_id, action, jti, exp, agora, agora, sandbox_id, exec_id, run_id, intention_digest);
       const rows = cur.toArray ? cur.toArray() : [];
       if (rows.length !== 1) return { claimed: false };
-      this.sql.exec("UPDATE mission_reservations SET next_idx = ?, blocked = ?, updated_at = ? WHERE mission_id = ?",
-        idx + 1, (res.blocked || (cleanup && idx > res.next_idx)) ? 1 : 0, agora, mission_id);
+      if (logout || refresh) {
+        const col=refresh?"refresh_hash":"token_hash";
+        const moved=this.sql.exec(`UPDATE sessions SET state=?,updated_at=? WHERE ${col}=? AND mission_id=? AND authorization_id=? AND state=? RETURNING token_hash`,
+          logout?"logout_pending":"refresh_pending",agora,session_binding.hash,mission_id,authorization_id,logout?"open":"closed").toArray();
+        if(moved.length!==1)throw Error("session transition conflict");
+      }
+      if (cleanup) this.sql.exec("UPDATE mission_reservations SET blocked = 1, updated_at = ? WHERE mission_id = ?", agora, mission_id);
       return { claimed: true, state: "consumed" };
     };
-    try { return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(run) : run(); }
+    try { return this.ctx.storage.transactionSync ? this.ctx.storage.transactionSync(run) : { conflict: true }; }
     catch { return { claimed: false, conflict: true }; }
   }
   transition({ authorization_id, mission_id, action, from, to, agora, provider_correlation = null,
-      evidence = null, evidence_signature = null, receipt_envelope = null, receipt_signature = null, sandbox_id = null, exec_id = null }) {
+      evidence = null, evidence_signature = null, receipt_envelope = null, receipt_signature = null, sandbox_id = null, exec_id = null, eligible = false, session_resolution = null }) {
     const key = `${authorization_id}\n${mission_id}\n${action}`;
+    const run = () => {
+    const reservation = this.sql.exec("SELECT * FROM mission_reservations WHERE mission_id = ?", mission_id).toArray()[0];
+    if (!reservation || reservation.authorization_id !== authorization_id) return { updated: false };
+    if(to==="completed"&&(!receipt_envelope||!receipt_signature))return {updated:false};
+    if(session_resolution){
+      const sr=session_resolution;
+      const found=this.sql.exec("SELECT * FROM sessions WHERE mission_id=? AND authorization_id=? AND identity=? AND user_id=? AND session_id=?",
+        mission_id,authorization_id,sr.identity,sr.user_id,sr.session_id).toArray()[0];
+      if(!found || sr.identity!==action[0] || !["pending","uncertain","logout_pending","refresh_pending"].includes(found.state) ||
+          sr.observed_state!=="all_related_sessions_closed")return {updated:false};
+    }
     const cur = this.sql.exec(
       `UPDATE mission_claims SET state = ?, updated_at = ?,
          provider_correlation = COALESCE(?, provider_correlation), evidence = COALESCE(?, evidence), evidence_signature = COALESCE(?, evidence_signature),
@@ -124,14 +162,39 @@ export class AntiReplayDO {
       to, agora, provider_correlation, evidence, evidence_signature, receipt_envelope, receipt_signature,
       sandbox_id, exec_id, key, ...from);
     const rows = cur.toArray ? cur.toArray() : [];
-    if (rows.length === 1 && to === "uncertain")
-      this.sql.exec("UPDATE mission_reservations SET blocked = 1, updated_at = ? WHERE mission_id = ?", agora, mission_id);
+    if (rows.length === 1) {
+      if(session_resolution){
+        const sr=session_resolution;
+        this.sql.exec("UPDATE sessions SET state='closed',updated_at=? WHERE mission_id=? AND authorization_id=? AND identity=? AND user_id=? AND session_id=?",
+          agora,mission_id,authorization_id,sr.identity,sr.user_id,sr.session_id);
+      }
+      const actions = JSON.parse(reservation.actions_json), idx = actions.indexOf(action);
+      const advance = to === "completed" && eligible && idx === reservation.next_idx && !reservation.blocked;
+      const next = advance ? idx + 1 : reservation.next_idx;
+      const blocked = reservation.blocked || to !== "completed" || !eligible;
+      const sessions = this.sql.exec("SELECT * FROM sessions WHERE mission_id = ? AND authorization_id = ?", mission_id, authorization_id).toArray();
+      const unsettled = sessions.some(s => s.state !== "closed") ||
+        actions.some(a => ["consumed","uncertain"].includes(this.stateOf({ authorization_id, mission_id, action: a })?.state));
+      const allNormal = actions.slice(next).every(a => a.endsWith("_CLEANUP_LOGOUT"));
+      const terminal = blocked ? (unsettled ? "reconciliation_required" : "failed_closed") :
+        allNormal && sessions.length === 2 && !unsettled ? "completed" : "active";
+      this.sql.exec("UPDATE mission_reservations SET next_idx = ?, blocked = ?, updated_at = ?, terminal = ? WHERE mission_id = ?",
+        next, blocked ? 1 : 0, agora, terminal, mission_id);
+    }
     return { updated: rows.length === 1, state: rows[0]?.state ?? null };
+    };
+    if (!this.ctx.storage.transactionSync) return { updated: false };
+    return this.ctx.storage.transactionSync(run);
   }
   sessionRegister(d) {
+    const res=this.sql.exec("SELECT * FROM mission_reservations WHERE mission_id=?",d.mission_id).toArray()[0];
+    const claim=this.stateOf({...d,action:d.identity+"_PASSWORD_LOGIN"});
+    if(!res || res.authorization_id!==d.authorization_id || res.run_id!==d.run_id ||
+       res.sandbox_id!==d.sandbox_id || res.exec_id!==d.exec_id || claim?.state!=="consumed" ||
+       !["A","B"].includes(d.identity))return {registered:false};
     const cur = this.sql.exec(
       `INSERT INTO sessions (token_hash, refresh_hash, identity, user_id, session_id, sandbox_id, exec_id, state, mission_id, authorization_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?) ON CONFLICT(token_hash) DO NOTHING RETURNING token_hash`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) ON CONFLICT(token_hash) DO NOTHING RETURNING token_hash`,
       d.token_hash, d.refresh_hash, d.identity, d.user_id, d.session_id, d.sandbox_id, d.exec_id,
       d.mission_id, d.authorization_id, d.agora, d.agora);
     return { registered: (cur.toArray ? cur.toArray() : []).length === 1 };
@@ -140,22 +203,31 @@ export class AntiReplayDO {
     const col = d.kind === "refresh" ? "refresh_hash" : "token_hash";
     const cur = this.sql.exec(`SELECT * FROM sessions WHERE ${col} = ?`, d.hash);
     const row = (cur.toArray ? cur.toArray() : [])[0];
-    const ok = Boolean(row && row.identity === d.identity && row.sandbox_id === d.sandbox_id
-      && row.exec_id === d.exec_id && (!d.user_id || row.user_id === d.user_id)
-      && (!d.session_id || row.session_id === d.session_id));
-    return { ok, state: row?.state ?? null, session_id: row?.session_id ?? null, user_id: row?.user_id ?? null };
+    const reservation = this.sql.exec("SELECT * FROM mission_reservations WHERE mission_id = ?", d.mission_id).toArray()[0];
+    const ok = Boolean(row && reservation && reservation.run_id === d.run_id &&
+      reservation.authorization_id === d.authorization_id &&
+      row.mission_id === d.mission_id && row.authorization_id === d.authorization_id &&
+      row.identity === d.identity && row.sandbox_id === d.sandbox_id &&
+      row.exec_id === d.exec_id && row.user_id === d.user_id &&
+      (d.kind === "refresh" || row.session_id === d.session_id));
+    return { ok, state: ok ? row.state : null, session_id: ok ? row.session_id : null, user_id: ok ? row.user_id : null };
   }
   sessionTransition(d) {
+    const binding = this.sessionCheck(d);
+    const allowed = {pending:["open","uncertain"],open:["uncertain"],logout_pending:["closed","uncertain"],refresh_pending:["closed","uncertain"]};
+    if (!binding.ok || !allowed[binding.state]?.includes(d.to)) return { updated: false };
+    const col = d.kind === "refresh" ? "refresh_hash" : "token_hash";
+    const row = this.sql.exec(`SELECT * FROM sessions WHERE ${col} = ?`, d.hash).toArray()[0];
     const cur = this.sql.exec(
-      "UPDATE sessions SET state = ?, updated_at = ? WHERE token_hash = ? AND identity = ? RETURNING token_hash, state",
-      d.to, d.agora, d.token_hash, d.identity);
+      "UPDATE sessions SET state = ?, updated_at = ? WHERE token_hash = ? AND identity = ? AND state = ? RETURNING token_hash, state",
+      d.to, d.agora, row.token_hash, d.identity, binding.state);
     const rows = cur.toArray ? cur.toArray() : [];
     return { updated: rows.length === 1, state: rows[0]?.state ?? null };
   }
   stateOf({ authorization_id, mission_id, action }) {
     const key = `${authorization_id}\n${mission_id}\n${action}`;
     const cur = this.sql.exec(
-      "SELECT state, provider_correlation, evidence, evidence_signature, receipt_envelope, receipt_signature, sandbox_id, exec_id, run_id FROM mission_claims WHERE claim_key = ?", key);
+      "SELECT state, provider_correlation, evidence, evidence_signature, receipt_envelope, receipt_signature, sandbox_id, exec_id, run_id, jti, intention_digest, exp, created_at FROM mission_claims WHERE claim_key = ?", key);
     const rows = cur.toArray ? cur.toArray() : [];
     return rows[0] ?? null;
   }
@@ -209,7 +281,8 @@ export class AntiReplayDO {
           || ev.action !== d.action || typeof ev.run_id !== "string"
           || typeof ev.sandbox_id !== "string" || typeof ev.exec_id !== "string"
           || !cur0 || cur0.run_id !== ev.run_id || cur0.sandbox_id !== ev.sandbox_id
-          || cur0.exec_id !== ev.exec_id
+          || cur0.exec_id !== ev.exec_id || cur0.jti !== ev.jti || cur0.intention_digest !== ev.intention_digest
+          || ev.ts < cur0.created_at - 30 || ev.ts > cur0.exp + 30
           || JSON.stringify(ev).length > 8192
           || typeof d.evidence_signature !== "string"
           || !this.env?.RECONCILE_PUBLIC_KEY_JWK
@@ -217,12 +290,22 @@ export class AntiReplayDO {
         return Response.json({ error: "evidencia_reconciliacao_invalida" }, { status: 400 });
       const r = this.transition({ ...d, from: ["uncertain", "consumed"], to: "reconciled", agora,
         provider_correlation: ev.provider_correlation,
-        evidence: JSON.stringify(ev), evidence_signature: d.evidence_signature });
+        evidence: JSON.stringify(ev), evidence_signature: d.evidence_signature,
+        session_resolution: ev.session_resolution ?? null });
       return Response.json(r, { status: r.updated ? 200 : 409 });
+    }
+    if (url.pathname === "/failure") {
+      const s = this.stateOf(d);
+      if (!s || !d.envelope || !d.signature) return Response.json({ stored:false },{status:400});
+      const key = `${d.authorization_id}\n${d.mission_id}\n${d.action}`;
+      const rows = this.sql.exec("INSERT INTO failure_evidence (claim_key,envelope,signature) VALUES (?,?,?) ON CONFLICT(claim_key) DO NOTHING RETURNING claim_key",key,d.envelope,d.signature).toArray();
+      return Response.json({stored:rows.length===1},{status:rows.length===1?200:409});
     }
     if (url.pathname === "/state") {
       const s = this.stateOf(d);
-      return Response.json(s ?? { state: null }, { status: s ? 200 : 404 });
+      const key = `${d.authorization_id}\n${d.mission_id}\n${d.action}`;
+      const failure = this.sql.exec("SELECT envelope, signature FROM failure_evidence WHERE claim_key = ?", key).toArray()[0] ?? null;
+      return Response.json(s ? {...s, failure} : { state: null }, { status: s ? 200 : 404 });
     }
     return Response.json({ error: "rota_invalida" }, { status: 404 });
   }
@@ -232,9 +315,11 @@ async function doCall(env, path, payload) {
   if (!env?.ANTI_REPLAY) return null;
   try {
     const stub = env.ANTI_REPLAY.get(env.ANTI_REPLAY.idFromName(DO_NOME));
+    const remaining=Math.min(3000,(env.__cc524_deadline??(Date.now()+3000))-Date.now());
+    if(remaining<=0)return null;
     return await stub.fetch(`https://anti-replay.internal${path}`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload) });
+      method:"POST",headers:{"content-type":"application/json"},signal:AbortSignal.timeout(remaining),
+      body:JSON.stringify(payload)});
   } catch { return null; }
 }
 
@@ -352,6 +437,7 @@ export async function validarIntencao(request, env, corpoTexto, agoraS = Math.fl
   // Vinculo de sessao observado pelo provedor no dominio custodiante:
   // decode de JWT nao e autenticacao; token/refresh devem casar com o hash
   // registrado na emissao (login) para esta identidade/sandbox/exec.
+  let sessionBinding = null;
   if (!ehLogin) {
     let kind = "token", segredo = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
     if (ehRefresh) {
@@ -359,14 +445,17 @@ export async function validarIntencao(request, env, corpoTexto, agoraS = Math.fl
       try { segredo = JSON.parse(corpoTexto).refresh_token || ""; } catch { segredo = ""; }
     }
     if (!segredo) return { ok: false, erro: "sessao_ausente", status: 401 };
-    const chkResp = await doCall(env, "/session-check", { kind,
-      hash: await sha256Hex(segredo), identity: intencao.identity,
-      sandbox_id: intencao.sandbox_id, exec_id: intencao.exec_id,
-      user_id: claims?.sub ?? null, session_id: claims?.session_id ?? null });
+    sessionBinding = {kind, hash: await sha256Hex(segredo), identity: intencao.identity,
+      sandbox_id: intencao.sandbox_id, exec_id: intencao.exec_id, mission_id: intencao.mission_id,
+      authorization_id: intencao.authorization_id, run_id: intencao.run_id,
+      user_id: esperadoId, session_id: ehRefresh ? null : claims?.session_id ?? null};
+    const chkResp = await doCall(env, "/session-check", sessionBinding);
     let chk = null; try { chk = chkResp ? await chkResp.json() : null; } catch {}
     if (!chk?.ok) return { ok: false, erro: "sessao_nao_vinculada", status: 401 };
     const logout = intencao.path.startsWith("/auth/v1/logout");
-    if (logout && chk.state !== "open") return { ok: false, erro: "sessao_nao_aberta", status: 401 };
+    const expectedState = ehRefresh || intencao.action === "A_ACCESS_AFTER_LOCAL_LOGOUT" ? "closed" :
+      intencao.action.endsWith("_AUTH_USER") ? "pending" : "open";
+    if (chk.state !== expectedState) return { ok: false, erro: "sessao_estado_divergente", status: 401 };
     // Residual JWT apos logout local e legitimo: token vinculado closed passa
     // em HEAD/GET; refresh vinculado closed e a negativa esperada do canonico.
   }
@@ -375,12 +464,12 @@ export async function validarIntencao(request, env, corpoTexto, agoraS = Math.fl
     mission_id: intencao.mission_id, run_id: intencao.run_id, sandbox_id: intencao.sandbox_id,
     exec_id: intencao.exec_id, sequence_index: intencao.sequence_index,
     action: intencao.action, jti: intencao.jti,
-    exp: intencao.exp, agora: agoraS, plan_digest: intencao.plan_digest,
+    exp: intencao.exp, agora: agoraS, intention_digest: await sha256Hex(canonicalJson(intencao)), session_binding: sessionBinding, plan_digest: intencao.plan_digest,
     config_digest: intencao.config_digest, revision_sha: intencao.revision_sha });
   if (!claim) return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
   if (claim.status === 409) return { ok: false, erro: "missao_ja_consumida", status: 409 };
   if (claim.status !== 200) return { ok: false, erro: "anti_replay_indisponivel", status: 503 };
-  return { ok: true, intencao };
+  return { ok: true, intencao, sessionBinding };
 }
 
 async function emitirRecibo(env, intencao, { method, path, status, count, classification, corpoBuf }) {
@@ -396,6 +485,7 @@ async function emitirRecibo(env, intencao, { method, path, status, count, classi
 }
 
 export async function handle(request, env = {}, fetchImpl = fetch) {
+  env={...env,__cc524_deadline:Date.now()+14000};
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/__agencia_health") {
     return Response.json({ status: "ok", mode: "gateway-custodiante-candidato", host: HOST,
@@ -435,6 +525,24 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
     const dados = await r.json().catch(() => ({}));
     return Response.json(dados, { status: r.status });
   }
+  if (request.method === "POST" && ["/__agencia_evidence","/__agencia_reconcile"].includes(url.pathname)) {
+    // Independent read/reconciliation authority; never export token/session rows.
+    let q; try { q = await request.json(); } catch { q = null; }
+    const p=q?.payload, now=Math.floor(Date.now()/1000);
+    if (!p || p.aud !== GATEWAY_URL || p.operation !== url.pathname || !Number.isInteger(p.iat) ||
+        !Number.isInteger(p.exp) || p.iat > now+30 || p.exp <= now || p.exp-p.iat > 120 ||
+        !env.RECONCILE_PUBLIC_KEY_JWK || !await verifyEd25519(env.RECONCILE_PUBLIC_KEY_JWK,p,q.signature||""))
+      return Response.json({error:"evidence_authority_denied"},{status:401});
+    const binding={authorization_id:p.authorization_id,mission_id:p.mission_id,action:p.action};
+    const read=await doCall(env,"/state",binding);
+    const s=read?.status===200 ? await read.json() : null;
+    if (!s || s.run_id!==p.run_id || s.sandbox_id!==p.sandbox_id || s.exec_id!==p.exec_id ||
+        s.jti!==p.jti || s.intention_digest!==p.intention_digest)
+      return Response.json({error:"evidence_binding_denied"},{status:404});
+    if (url.pathname==="/__agencia_evidence") return Response.json(s,{headers:{"cache-control":"no-store"}});
+    const rec=await doCall(env,"/reconcile",{...binding,evidence_signed:p.evidence,evidence_signature:p.evidence_signature});
+    return Response.json(rec ? await rec.json() : {error:"unavailable"},{status:rec?.status??503});
+  }
   if (!rotaPermitida(request.method, url))
     return Response.json({ error: "contrato_violado" }, { status: 403 });
   const corpoBuf = ["GET", "HEAD"].includes(request.method)
@@ -459,7 +567,7 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
     if (!r || r.status !== 200) return null;
     try { return await r.json(); } catch { return null; }
   };
-  const finalizar = async ({ to, evidence, status, count, classification, corpoBuf }) => {
+  const finalizar = async ({ to, evidence, status, count, classification, corpoBuf, eligible = false }) => {
     // HEAD: recibo assina bytes vazios tambem em falha (corpo nao observavel).
     const corpoRecibo = request.method === "HEAD" ? new ArrayBuffer(0) : corpoBuf;
     let rec;
@@ -468,7 +576,7 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
     catch { rec = null; }
     if (rec) {
       const r = await doCall(env, "/transition", { authorization_id: intencao.authorization_id,
-        mission_id: intencao.mission_id, action: intencao.action, to, agora, evidence,
+        mission_id: intencao.mission_id, action: intencao.action, to, agora, evidence, eligible,
         receipt_envelope: rec.bruto, receipt_signature: rec.assinatura,
         sandbox_id: intencao.sandbox_id, exec_id: intencao.exec_id });
       let ok = false;
@@ -483,7 +591,7 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
       if (estado && ["completed", "uncertain", "reconciled"].includes(estado.state)
           && estado.receipt_envelope && estado.receipt_signature)
         return { ok: false, persisted: true, commit_indeterminado: true,
-          rec: { bruto: estado.receipt_envelope, assinatura: estado.receipt_signature },
+          rec: { bruto: estado.receipt_envelope, assinatura: estado.receipt_signature }, attempted:rec,
           erroBody: new TextEncoder().encode(JSON.stringify({ error: "commit_indeterminado", state: estado.state })) };
       if (!estado)
         return { ok: false, persisted: false, commit_indeterminado: true, rec,
@@ -510,36 +618,44 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
             rec: { bruto: estado.receipt_envelope, assinatura: estado.receipt_signature }, erroBody };
       }
       // Nunca alegar uncertain persistido sem confirmacao/readback do DO.
-      return { ok: false, rec: recU, persisted: ok2, erroBody };
+      return { ok: false, rec: recU, attempted:rec, persisted: ok2, erroBody };
     }
     return { ok: false, rec: null, persisted: false, erroBody };
   };
-  const respostaIncerta = (fin) => new Response(fin.erroBody, { status: 502, headers: {
-    "content-type": "application/json",
-    "x-agencia-persistence": fin.persisted ? "confirmed" : "unconfirmed",
-    ...(fin.rec ? { "x-agencia-receipt": fin.rec.bruto,
-      "x-agencia-receipt-signature": fin.rec.assinatura } : {}) } });
+  const respostaIncerta = async (fin) => {
+    const body = request.method === "HEAD" ? null : fin.erroBody;
+    const rec = await emitirRecibo(env,intencao,{method:request.method,path:url.pathname+url.search,status:502,count:null,
+      classification:"EFFECT_UNCERTAIN",corpoBuf:body??new ArrayBuffer(0)}).catch(()=>null);
+    const proof={v:1,intention_digest:await sha256Hex(canonicalJson(intencao)),
+      persistence:fin.persisted&&!fin.commit_indeterminado?"confirmed":"indeterminate",
+      original_envelope:(fin.attempted??fin.rec)?.bruto??null,original_signature:(fin.attempted??fin.rec)?.assinatura??null,
+      stored_envelope:fin.rec?.bruto??null,stored_signature:fin.rec?.assinatura??null,
+      error_envelope:rec?.bruto??null,error_signature:rec?.assinatura??null};
+    const envelope=b64urlJson(proof), signature=await signEd25519(env.RECEIPT_SIGNING_KEY_JWK,proof).catch(()=>null);
+    if(signature) await doCall(env,"/failure",{authorization_id:intencao.authorization_id,
+      mission_id:intencao.mission_id,action:intencao.action,envelope,signature});
+    return new Response(body,{status:502,headers:{"content-type":"application/json","cache-control":"no-store",
+      "x-agencia-persistence":proof.persistence==="confirmed"?"confirmed":"unconfirmed",
+      ...(rec?{"x-agencia-receipt":rec.bruto,"x-agencia-receipt-signature":rec.assinatura}:{}),
+      ...(signature?{"x-agencia-failure":envelope,"x-agencia-failure-signature":signature}:{})}});
+  };
   let resp;
   try {
     resp = await fetchImpl(`https://${HOST}${url.pathname}${url.search}`, {
       method: request.method, headers,
       body: ["GET", "HEAD"].includes(request.method) ? undefined : corpoBuf,
-      redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(15000) });
+      redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(Math.max(1,Math.min(8000,env.__cc524_deadline-Date.now()))) });
   } catch {
     const erroBody = new TextEncoder().encode(JSON.stringify({ error: "efeito_incerto" }));
     const fin = await finalizar({ to: "uncertain", evidence: "UPSTREAM_NETWORK_ERROR",
       status: 0, count: null, classification: "EFFECT_UNCERTAIN", corpoBuf: erroBody });
-    return fin.ok ? new Response(erroBody, { status: 502, headers: {
-      "content-type": "application/json", "x-agencia-receipt": fin.rec.bruto,
-      "x-agencia-receipt-signature": fin.rec.assinatura } }) : respostaIncerta(fin);
+    return respostaIncerta(fin.ok ? {...fin,erroBody} : fin);
   }
   if (resp.status >= 300 && resp.status < 400) {
     const erroBody = new TextEncoder().encode(JSON.stringify({ error: "redirect_recusado" }));
     const fin = await finalizar({ to: "uncertain", evidence: "UPSTREAM_REDIRECT_REFUSED",
       status: resp.status, count: null, classification: "EFFECT_UNCERTAIN", corpoBuf: erroBody });
-    return fin.ok ? new Response(erroBody, { status: 502, headers: {
-      "content-type": "application/json", "x-agencia-receipt": fin.rec.bruto,
-      "x-agencia-receipt-signature": fin.rec.assinatura } }) : respostaIncerta(fin);
+    return respostaIncerta(fin.ok ? {...fin,erroBody} : fin);
   }
   let corpoSaida;
   try { corpoSaida = request.method === "HEAD" ? null : await resp.arrayBuffer(); }
@@ -557,13 +673,15 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
   const ehLogoutResp = url.pathname === "/auth/v1/logout";
   const bearer = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
   let sessaoOk = true;
+  let json = null; try { if (corpoSaida) json = JSON.parse(new TextDecoder().decode(corpoSaida)); } catch {}
+  const moveSession = async(to) => v.sessionBinding && (await doCall(env,"/session-transition",{...v.sessionBinding,to,agora}))?.status===200;
   if (ehLoginResp && resp.status === 200) {
     try {
       const data = JSON.parse(new TextDecoder().decode(corpoSaida));
       const claims = parseB64urlJson((data.access_token || "").split(".")[1]);
       const esperadoId = env[`CC524_USER_${intencao.identity}_ID`];
-      if (claims.sub !== esperadoId || !claims.session_id || claims.role !== "authenticated"
-          || claims.iss !== `https://${HOST}/auth/v1` || data.user?.id !== claims.sub
+      if (claims.sub !== esperadoId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(claims.session_id||"") || claims.role !== "authenticated"
+          || claims.iss !== `https://${HOST}/auth/v1` || !Number.isInteger(claims.iat) || claims.iat < agora-30 || claims.iat > agora+30 || !Number.isInteger(claims.exp) || claims.exp <= agora || data.user?.id !== claims.sub
           || data.user?.email !== `cc524-session-fixture-${intencao.identity.toLowerCase()}@hml.invalid`
           || typeof data.refresh_token !== "string" || !data.refresh_token) sessaoOk = false;
       else {
@@ -572,31 +690,35 @@ export async function handle(request, env = {}, fetchImpl = fetch) {
           refresh_hash: await sha256Hex(data.refresh_token), identity: intencao.identity,
           user_id: claims.sub, session_id: claims.session_id,
           sandbox_id: intencao.sandbox_id, exec_id: intencao.exec_id,
-          mission_id: intencao.mission_id, authorization_id: intencao.authorization_id,
+          mission_id: intencao.mission_id, authorization_id: intencao.authorization_id, run_id:intencao.run_id,
           agora });
         sessaoOk = reg?.status === 200;
       }
     } catch { sessaoOk = false; }
-  } else if (ehLogoutResp && resp.status === 204 && bearer) {
-    const tr = await doCall(env, "/session-transition", { token_hash: await sha256Hex(bearer),
-      identity: intencao.identity, to: "closed", agora });
-    sessaoOk = tr?.status === 200;
-  } else if (ehRefreshResp && resp.status === 200 && bearer) {
-    const tr = await doCall(env, "/session-transition", { token_hash: await sha256Hex(bearer),
-      identity: intencao.identity, to: "uncertain", agora });
-    sessaoOk = tr?.status === 200;
+  } else if (intencao.action.endsWith("_AUTH_USER") && resp.status === 200) {
+    sessaoOk = json?.id === v.sessionBinding?.user_id &&
+      json?.email === `cc524-session-fixture-${intencao.identity.toLowerCase()}@hml.invalid` && await moveSession("open");
+  } else if (ehLogoutResp) {
+    sessaoOk = resp.status === 204 && await moveSession("closed");
+    if (!sessaoOk) await moveSession("uncertain");
+  } else if (ehRefreshResp) {
+    // Refresh has no bearer; positive or unclassified response is uncertain.
+    if(eligibleOutcome(intencao.action,resp.status,null,json))sessaoOk=await moveSession("closed");
+    else {await moveSession("uncertain");sessaoOk=false;}
   }
   if (!sessaoOk) {
     const erroBody = new TextEncoder().encode(JSON.stringify({ error: "efeito_incerto" }));
+    const observed=await emitirRecibo(env,intencao,{method:request.method,path:url.pathname+url.search,status:resp.status,count:null,classification:"EFFECT_UNCERTAIN",corpoBuf:corpoSaida??new ArrayBuffer(0)}).catch(()=>null);
     const finS = await finalizar({ to: "uncertain", evidence: "SESSION_BINDING_UNCONFIRMED",
       status: resp.status, count: null, classification: "EFFECT_UNCERTAIN", corpoBuf: erroBody });
-    return respostaIncerta(finS.ok ? { ...finS, erroBody } : finS);
+    return respostaIncerta({...finS,erroBody:finS.erroBody??erroBody,attempted:observed??finS.attempted});
   }
   const cr = /^(?:\d+-\d+|\*)\/(\d+)$/.exec(resp.headers.get("content-range") || "");
   const count = cr ? Number(cr[1]) : null;
   const incerto = resp.status >= 500;
   const fin = await finalizar({ to: incerto ? "uncertain" : "completed",
     evidence: `HTTP_${resp.status}`, status: resp.status, count,
+    eligible: !incerto && eligibleOutcome(intencao.action,resp.status,count,json),
     classification: incerto ? "EFFECT_UNCERTAIN" : (resp.status >= 400 ? "HTTP_NEGATIVE_OBSERVED" : "HTTP_OBSERVED"),
     corpoBuf: corpoSaida ?? new ArrayBuffer(0) });
   if (!fin.ok) return respostaIncerta(fin);

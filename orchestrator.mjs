@@ -6,7 +6,7 @@
 import { BASE, runGate, validateConfig } from "./hosted-http-gate.canonical.mjs";
 import { GATEWAY_URL, b64urlJson, canonicalJson, configDigest, parseB64urlJson, planDigest,
   requestDigest, sha256Hex, signEd25519, validateIntentionSchema, validateReceiptSchema,
-  validateReservationSchema, verifyEd25519 } from "./authority.mjs";
+  validateReservationSchema, verifyEd25519, eligibleOutcome } from "./authority.mjs";
 
 export { BASE, validateConfig };
 
@@ -182,15 +182,19 @@ export async function runMission({ env, intentions, reservation, receiptPublicKe
       "x-agencia-caller-signature": await signEd25519(callerSigningKeyJwk,
         { caller_id: callerId, reservation_digest: await sha256Hex(canonicalJson(rp)) }) },
     body: JSON.stringify({ reservation: rp, signature: reservation.signature }) });
-  if (reserveResp.status !== 200) throw Error(`MISSION_RESERVATION_BLOCKED_${reserveResp.status}`);
+  const acquired = await reserveResp.json().catch(()=>null);
+  if (reserveResp.status !== 200 || acquired?.reserved !== true || acquired.existing)
+    throw Error(`MISSION_RESERVATION_BLOCKED_${reserveResp.status}`);
   const deriver = makeActionDeriver(cfg);
-  const receipts = []; const records = [];
+  const receipts = []; const records = []; let nextAction=0;
   const transport = async (urlString, init = {}) => {
     const url = new URL(urlString);
     if (url.origin !== BASE) throw Error("TRANSPORT_HOST_DENIED");
     if (!(url.pathname.startsWith("/auth/v1/") || url.pathname.startsWith("/rest/v1/")))
       throw Error("TRANSPORT_PATH_DENIED");
-    const { action, identity } = deriver.derive(url, init);
+    let { action, identity } = deriver.derive(url, init);
+    if (action.endsWith("_LOCAL_LOGOUT") && EXPECTED_ACTIONS[nextAction] !== action)
+      action = `${identity}_CLEANUP_LOGOUT`;
     const item = byAction.get(action);
     if (!item) throw Error(`INTENTION_MISSING_${action}`);
     byAction.delete(action); // uso unico local; autoridade duravel e o DO do gateway
@@ -213,7 +217,7 @@ export async function runMission({ env, intentions, reservation, receiptPublicKe
       method: init.method || "GET", headers, body: init.body, redirect: "manual",
       cache: init.cache || "no-store",
       signal: init.signal || AbortSignal.timeout(15000) });
-    const bodyBuf = init.method === "HEAD" ? new ArrayBuffer(0) : await resp.arrayBuffer();
+    let bodyBuf;
     // Recibo obrigatorio e verificavel; ausencia/invalidade = falha (efeito incerto).
     const receiptB64 = resp.headers.get("x-agencia-receipt");
     const receiptSig = resp.headers.get("x-agencia-receipt-signature");
@@ -229,17 +233,41 @@ export async function runMission({ env, intentions, reservation, receiptPublicKe
       sandbox_id: sandboxId, exec_id: execId, action,
       identity, jti: p.jti, revision_sha: cfg.reviewedSha, method: p.method, path,
       intention_digest: await sha256Hex(canonicalJson(p)), config_digest: cfgDigest,
-      plan_digest: expectedPlan, body_sha256: await sha256Hex(bodyBuf) };
+      plan_digest: expectedPlan };
     for (const [k, val] of Object.entries(expected))
       if (receipt[k] !== val) throw Error(`RECEIPT_BINDING_INVALID_${action}_${k}`);
-    if (receipt.classification === "EFFECT_UNCERTAIN") {
-      receipts.push({ receipt, signature: receiptSig, envelope_b64: receiptB64 });
-      throw Error(`EFFECT_UNCERTAIN_${action}`); // sem retry cego; reconciliacao no DO
+    const itemEvidence={receipt,signature:receiptSig,envelope_b64:receiptB64,
+      body_matches:false};
+    receipts.push(itemEvidence);
+    const f=resp.headers.get("x-agencia-failure"),fs=resp.headers.get("x-agencia-failure-signature");
+    if(f&&fs){
+      const proof=parseB64urlJson(f);
+      if(proof.intention_digest===expected.intention_digest && proof.error_envelope===receiptB64 &&
+        proof.error_signature===receiptSig && await verifyEd25519(receiptPublicKeyJwk,proof,fs)){
+        itemEvidence.failure={proof,signature:fs,envelope_b64:f};
+        if(proof.original_envelope&&proof.original_signature){
+          const original=parseB64urlJson(proof.original_envelope);
+          if(!validateReceiptSchema(original)&&Object.entries(expected).every(([k,v])=>original[k]===v)&&
+            await verifyEd25519(receiptPublicKeyJwk,original,proof.original_signature))
+            itemEvidence.original={receipt:original,signature:proof.original_signature,envelope_b64:proof.original_envelope};
+        }
+        if(proof.stored_envelope&&proof.stored_signature){
+          const stored=parseB64urlJson(proof.stored_envelope);
+          if(!validateReceiptSchema(stored)&&Object.entries(expected).every(([k,v])=>stored[k]===v)&&
+            await verifyEd25519(receiptPublicKeyJwk,stored,proof.stored_signature))
+            itemEvidence.stored={receipt:stored,signature:proof.stored_signature,envelope_b64:proof.stored_envelope};
+        }
+      }
     }
+    try{bodyBuf=init.method==="HEAD"?new ArrayBuffer(0):await resp.arrayBuffer();
+      itemEvidence.body_matches=receipt.body_sha256===await sha256Hex(bodyBuf);
+    }catch{throw Error(`RECEIPT_BODY_UNAVAILABLE_${action}`);}
+    if(!itemEvidence.body_matches || receipt.classification==="EFFECT_UNCERTAIN") throw Error(`EFFECT_UNCERTAIN_${action}`);
     if (receipt.status !== resp.status) throw Error(`RECEIPT_BINDING_INVALID_${action}_status`);
     if (receipt.count !== (cr ? Number(cr[1]) : null))
       throw Error(`RECEIPT_BINDING_INVALID_${action}_count`);
-    receipts.push({ receipt, signature: receiptSig, envelope_b64: receiptB64 });
+    let json=null; try { json=JSON.parse(new TextDecoder().decode(bodyBuf)); } catch {}
+    if(EXPECTED_ACTIONS[nextAction]===action && eligibleOutcome(action,resp.status,receipt.count,json))nextAction++;
     if (action.endsWith("_PASSWORD_LOGIN") && resp.status === 200) {
       try { deriver.learn(identity, JSON.parse(new TextDecoder().decode(bodyBuf))); } catch {}
     }
@@ -252,7 +280,7 @@ export async function runMission({ env, intentions, reservation, receiptPublicKe
   } catch (e) {
     // Falha parcial: evidencia completa preservada e exportavel.
     e.receipts = receipts; e.records = records;
-    e.mission_id = missionId; e.authorization_id = authorizationId;
+    e.mission_id = missionId; e.authorization_id = authorizationId; e.run_id=runId; e.sandbox_id=sandboxId; e.exec_id=execId;
     throw e;
   }
   return { records, receipts, mission_id: missionId, authorization_id: authorizationId,

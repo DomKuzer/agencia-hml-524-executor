@@ -111,3 +111,16 @@ export function validateReservationSchema(p, agoraS = Math.floor(Date.now() / 10
   if (!(p.exp > agoraS && p.iat <= agoraS + 30 && p.exp - p.iat <= 900)) return "reserva_janela";
   return null;
 }
+
+export function eligibleOutcome(action, status, count, json = null) {
+  if (action.endsWith("_PASSWORD_LOGIN") || action.endsWith("_AUTH_USER")) return status === 200;
+  if (action.endsWith("_MEMBERSHIP")) return status === 200 && count === 1;
+  if (action.endsWith("_OWN_WITNESS") || action === "B_DISPOSABLE_UNAFFECTED") return status === 200 && count > 0;
+  if (/_CROSS_[AB]$/.test(action)) return status === 200 && count === 0;
+  if (action.endsWith("_RESTRICTED_COLUMN")) return status === 403;
+  if (action === "A_REFRESH_AFTER_LOCAL_LOGOUT") return [400,401,403].includes(status) &&
+    ["refresh_token_not_found","session_not_found"].includes(json?.error_code);
+  if (action === "A_ACCESS_AFTER_LOCAL_LOGOUT") return [401,403].includes(status) || (status === 200 && count !== null);
+  if (action.endsWith("_LOGOUT")) return status === 204;
+  return false;
+}
