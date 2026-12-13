@@ -1,0 +1,27 @@
+# agencia-k-transition — resultados dos testes (node --test, mocks locais HTTP)
+# node v24.22.1 — 2026-12-13T01:49:19+00:00
+✔ discover: inventário GitHub + Render somente-leitura (276.67034ms)
+✔ rebind dry-run (padrão): mostra plano exato e NÃO escreve (192.224288ms)
+✔ rebind live completo: PATCH + readback + deploy + health + restaura autoDeploy + recibo (219.025617ms)
+✔ divergência no readback → STOP + rollback verificado (202.790917ms)
+✔ deploy falhando → rollback para a origem anterior (208.030566ms)
+✔ recusa identidade pessoal e Luciana como automação (331.683162ms)
+✔ recusa live sem confirmação digitada do nome do serviço (386.286799ms)
+✔ broker: sem substituto verificado recusa revogar (EARLY_REVOCATION) (123.632386ms)
+✔ broker: rotação verifica substituto antes; revogação separada depois (387.18799ms)
+✔ broker: substituto com health falhando bloqueia revogação (192.413221ms)
+✔ broker sem endpoint configurado reporta ausência sem inventar (101.081643ms)
+✔ recibo JSONL: hash encadeado íntegro entre execuções e adulteração detectada (584.438337ms)
+✔ mintAppJwt: JWT RS256 válido para o GitHub App (27.304032ms)
+✔ redact: tokens de env e padrões conhecidos nunca vazam (0.986097ms)
+✔ config com segredo é recusada; exemplo limpo passa (1.379116ms)
+✔ parseGitHubRepoUrl (1.348971ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3404.887317
+EXIT=0

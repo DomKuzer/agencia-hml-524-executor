@@ -1,0 +1,1 @@
+{"_comentario":"Exemplo SEM segredos e SEM IDs inventados. Preencha id/repo/branch com a lista nominal sanitizada aprovada. Um serviço por vez; piloto primeiro.","ownerId":"","services":[{"_nota":"piloto U2 (HML, autoDeploy off, sem disco) — preencher antes de qualquer --live","branch":"","deploy":false,"healthUrl":"","id":"","name":"kaizen-krepair-r2-hml-preview","repo":""}]}

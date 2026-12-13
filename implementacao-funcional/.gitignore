@@ -1,0 +1,4 @@
+.env
+*.pem
+agencia-k-receipts.jsonl
+node_modules/
