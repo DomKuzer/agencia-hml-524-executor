@@ -5,6 +5,24 @@ export function normalizeRepo(url) {
   return String(url || '').trim().replace(/\/$/, '').replace(/\.git$/i, '').toLowerCase();
 }
 
+// Campo de Git Credentials SE a API expuser no raw (a doc pública não
+// garante): captura qualquer variante conhecida p/ prova de readback.
+export function extractGitCredential(raw) {
+  const s = raw && raw.service ? raw.service : raw;
+  if (!s) return { exposed: false, value: null, field: null };
+  const candidates = [
+    ['gitCredentials', s.gitCredentials], ['gitCredential', s.gitCredential],
+    ['gitCredentialsId', s.gitCredentialsId], ['credential', s.credential],
+    ['serviceDetails.gitCredentials', s.serviceDetails?.gitCredentials],
+  ];
+  for (const [field, v] of candidates) {
+    if (v == null || v === '') continue;
+    const value = typeof v === 'string' ? v : (v.login || v.accountLogin || v.name || v.id || null);
+    if (value) return { exposed: true, value: String(value), field };
+  }
+  return { exposed: false, value: null, field: null };
+}
+
 export function serviceView(raw) {
   const s = raw && raw.service ? raw.service : raw;
   if (!s) return null;
@@ -19,6 +37,7 @@ export function serviceView(raw) {
     autoDeployTrigger: s.autoDeployTrigger ?? (s.autoDeploy === 'yes' ? 'commit' : s.autoDeploy === 'no' ? 'off' : null),
     url: details.url || s.url || null,
     suspended: s.suspended || null,
+    gitCredential: extractGitCredential(s),
     raw: s,
   };
 }
@@ -90,11 +109,36 @@ export class RenderClient {
     });
   }
 
-  async createDeploy(id, { clearCache = 'do_not_clear' } = {}) {
+  // Somente NOMES das env vars (presença), valores descartados na origem.
+  async listEnvVarNames(id, apiKeyOverride) {
+    const key = apiKeyOverride || this.cfg.renderApiKey;
+    if (!key) throw new Error('RENDER_API_KEY ausente (env).');
+    const { data } = await this.http.get(
+      `${this.cfg.renderApiBase}/services/${encodeURIComponent(id)}/env-vars?limit=100`,
+      { token: key },
+    );
+    const items = Array.isArray(data) ? data : (data.envVars || []);
+    return items.map((item) => (item.envVar ? item.envVar.key : item.key)).filter(Boolean);
+  }
+
+  async listOwners(apiKeyOverride) {
+    const key = apiKeyOverride || this.cfg.renderApiKey;
+    if (!key) throw new Error('RENDER_API_KEY ausente (env).');
+    const { data } = await this.http.get(`${this.cfg.renderApiBase}/owners?limit=100`, { token: key });
+    const items = Array.isArray(data) ? data : (data.owners || []);
+    return items.map((item) => { const o = item.owner || item; return { id: o.id, name: o.name || null, type: o.type || null }; });
+  }
+
+  // commitId: SHA exato a deployar (api-docs.render.com/reference/
+  // create-deploy). Forward e rollback SEMPRE fixam o SHA — nunca
+  // "latest da branch", que pode ter mudado entre captura e deploy.
+  async createDeploy(id, { clearCache = 'do_not_clear', commitId = null } = {}) {
     this.requireKey();
+    const body = { clearCache };
+    if (commitId) body.commitId = commitId;
     const { data } = await this.http.post(
       `${this.cfg.renderApiBase}/services/${encodeURIComponent(id)}/deploys`,
-      { token: this.cfg.renderApiKey, body: { clearCache } },
+      { token: this.cfg.renderApiKey, body },
     );
     const d = data && data.deploy ? data.deploy : data;
     return { id: d.id, status: d.status };

@@ -2,23 +2,47 @@ import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { signAuthorization, signAttestation } from '../src/authorization.mjs';
 
 export const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'cli.mjs');
+export const PILOT_ID = 'srv-dbudrehsrm7s73eimq2g';
+export const BROKER_ID = 'srv-dc40tfgu01pc73ei3sl0';
+const in2h = () => new Date(Date.now() + 2 * 3600 * 1000).toISOString();
 
-// Mock HTTP local GitHub + Render + broker, com estado e registro de chamadas.
-// options: { readbackDivergence, deployStatus, brokerNewHealthOk }
+// MOCK fiel (rotulado): GitHub App+instalação, Render, broker MOCK.
+// Simula o estado APÓS as precondições humanas: App institucional
+// instalado, Render GitHub App na org alvo, atestados Dashboard assinados
+// e autorizações Governança+Cyber assinadas (fixtures Ed25519/RSA
+// geradas por execução, só em tmp). PATCH repo NÃO troca credencial:
+// deploy de repo fora de credentialAccess falha 422, como no Render real
+// sem credencial com acesso. options: readbackDivergence, deployStatus,
+// brokerNewHealthOk, credentialAccess, exposeCredential, deployCommit,
+// patchErrorAfterApply, readbackLag, brokerHealthEmpty,
+// rotateNoNewHealth, installationAccountType, installationPermissions,
+// renderAppMissingKaizenOS, serviceId, serviceName.
 export async function startMock(options = {}) {
   const state = {
     service: {
-      id: 'srv-mock0000000000000000',
-      name: 'kaizen-krepair-r2-hml-preview',
+      id: options.serviceId || PILOT_ID,
+      name: options.serviceName || 'kaizen-krepair-r2-hml-preview',
       type: 'web_service',
       ownerId: 'tea-mock',
       repo: 'https://github.com/vkb-lab/kaizen-prisma',
       branch: 'main',
       autoDeployTrigger: 'commit',
-      serviceDetails: { url: null }, // preenchido com a URL do mock
+      serviceDetails: { url: null },
+      ...(options.exposeCredential ? { gitCredentials: { login: options.exposeCredential } } : {}),
     },
+    brokerService: {
+      id: BROKER_ID, name: 'kaizen-ci-broker', type: 'background_worker',
+      ownerId: 'tea-mock', repo: 'https://github.com/vkb-lab/kaizen-prisma',
+      branch: 'mission/k-compute-ci-render-hml-20261126', autoDeployTrigger: 'off',
+      serviceDetails: { url: null },
+    },
+    credentialAccess: options.credentialAccess || ['vkb-lab/kaizen-prisma', 'kaizen-OS/kaizen-prisma'],
     deploys: [{
       id: 'dep-old', status: 'live',
       commit: { id: 'abc123oldcommit', message: 'old' },
@@ -27,6 +51,8 @@ export async function startMock(options = {}) {
     requests: [],
     brokerRevoked: false,
     brokerRotated: false,
+    lagOnce: null,
+    patchCount: 0,
   };
 
   const server = createServer((req, res) => {
@@ -38,64 +64,111 @@ export async function startMock(options = {}) {
       state.requests.push({ method: req.method, path: url.pathname, body: parsedBody, auth: req.headers.authorization || null });
       const json = (status, data) => {
         res.writeHead(status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(data));
+        res.end(data === undefined ? '' : JSON.stringify(data));
       };
       const p = url.pathname;
 
-      // GitHub
+      // GitHub App / instalação (prova de identidade)
+      if (p === '/github/app') return json(200, { id: 999, slug: options.appSlug || 'agencia-k-transition', owner: { login: 'kaizen-OS', type: 'Organization' } });
+      if (p === '/github/app/installations' && req.method === 'GET') {
+        return json(200, [{ id: 4242, account: { login: 'kaizen-OS', type: 'Organization' } }]);
+      }
+      const instMatch = p.match(/^\/github\/app\/installations\/(\d+)$/);
+      if (instMatch && req.method === 'GET') {
+        if (instMatch[1] === '186093496' && !options.brokerInstallationVisible) return json(404, { message: 'Not Found' });
+        return json(200, {
+          id: Number(instMatch[1]),
+          account: { login: options.installationAccountLogin || 'kaizen-OS', type: options.installationAccountType || 'Organization' },
+          permissions: options.installationPermissions || { contents: 'read', metadata: 'read' },
+          repository_selection: 'selected',
+        });
+      }
+      if (/^\/github\/app\/installations\/\d+\/access_tokens$/.test(p) && req.method === 'POST') {
+        return json(201, { token: 'ghs_scopedsecret', expires_at: in2h() });
+      }
+      if (p === '/github/user') return json(200, { login: 'mock-user', type: 'User' });
+      const orgInst = p.match(/^\/github\/orgs\/([^/]+)\/installation$/);
+      if (orgInst) {
+        if (orgInst[1] === 'kaizen-OS' && options.renderAppMissingKaizenOS) return json(404, { message: 'Not Found' });
+        return json(200, { id: orgInst[1] === 'vkb-lab' ? 136626272 : 777000, repository_selection: 'all', account: { login: orgInst[1], type: 'Organization' } });
+      }
       if (p === '/github/installation/repositories') {
         return json(200, {
           total_count: 1,
           repositories: [{
-            full_name: 'kaizen-OS/kaizen-prisma', private: true, default_branch: 'main',
+            id: 12345, full_name: 'kaizen-OS/kaizen-prisma', private: true, default_branch: 'main',
             html_url: 'https://github.com/kaizen-OS/kaizen-prisma',
             permissions: { metadata: true, contents: true },
           }],
         });
       }
-      if (/^\/github\/repos\/[^/]+\/[^/]+$/.test(p)) return json(200, { full_name: 'kaizen-OS/kaizen-prisma' });
+      const repoMatch = p.match(/^\/github\/repos\/([^/]+)\/([^/]+)$/);
+      if (repoMatch) return json(200, { id: 12345, full_name: `${repoMatch[1]}/${repoMatch[2]}`, private: true });
       if (/^\/github\/repos\/[^/]+\/[^/]+\/branches\/.+$/.test(p)) return json(200, { name: 'main', commit: { sha: 'def456newcommit' } });
 
       // Render
+      if (p === '/render/v1/owners') return json(200, [{ owner: { id: 'tea-mock', name: 'mock', type: 'team' }, cursor: 'x' }]);
       if (p === '/render/v1/services' && req.method === 'GET') {
-        return json(200, [{ service: state.service, cursor: 'x' }]);
+        return json(200, [{ service: state.service, cursor: 'x' }, { service: state.brokerService, cursor: 'y' }]);
+      }
+      if (p === `/render/v1/services/${BROKER_ID}` && req.method === 'GET') return json(200, state.brokerService);
+      if (p === `/render/v1/services/${BROKER_ID}/deploys` && req.method === 'GET') {
+        return json(200, [{ deploy: { id: 'dep-broker', status: 'live', commit: { id: 'brokercommit' } }, cursor: 'x' }]);
+      }
+      if (p === `/render/v1/services/${BROKER_ID}/env-vars`) {
+        return json(200, [{ envVar: { key: 'RENDER_API_KEY', value: 'broker-env-value-must-not-leak' }, cursor: 'x' }]);
       }
       if (p === `/render/v1/services/${state.service.id}` && req.method === 'GET') {
+        if (state.lagOnce) {
+          const lagged = { ...state.service, branch: state.lagOnce };
+          state.lagOnce = null;
+          return json(200, lagged);
+        }
         return json(200, state.service);
       }
       if (p === `/render/v1/services/${state.service.id}` && req.method === 'PATCH') {
-        state.service.repo = parsedBody.repo;
-        state.service.branch = options.readbackDivergence && parsedBody.repo.includes('kaizen-OS')
-          ? 'branch-divergente' : parsedBody.branch;
-        state.service.autoDeployTrigger = parsedBody.autoDeployTrigger;
+        state.patchCount++;
+        const apply = () => {
+          const oldBranch = state.service.branch;
+          state.service.repo = parsedBody.repo;
+          state.service.branch = options.readbackDivergence && parsedBody.repo.includes('kaizen-OS')
+            ? 'branch-divergente' : parsedBody.branch;
+          state.service.autoDeployTrigger = parsedBody.autoDeployTrigger;
+          if (options.readbackLag && state.patchCount === 1) state.lagOnce = oldBranch === parsedBody.branch ? 'branch-atrasada' : oldBranch;
+        };
+        if (options.patchErrorAfterApply && state.patchCount === 1) { apply(); return json(500, { message: 'mock: erro após aplicar PATCH' }); }
+        apply();
         return json(200, state.service);
       }
       if (p === `/render/v1/services/${state.service.id}/deploys` && req.method === 'GET') {
         return json(200, state.deploys.map((deploy) => ({ deploy, cursor: 'x' })));
       }
       if (p === `/render/v1/services/${state.service.id}/deploys` && req.method === 'POST') {
+        const fullName = state.service.repo.replace('https://github.com/', '');
+        if (!state.credentialAccess.includes(fullName)) {
+          return json(422, { message: `mock fiel: Git Credentials sem acesso a ${fullName}; deploy impossível (PATCH não troca credencial)` });
+        }
         const deploy = {
           id: `dep-${state.deploys.length}`, status: options.deployStatus || 'live',
-          commit: { id: 'def456newcommit', message: 'new' },
+          commit: { id: options.deployCommit || parsedBody?.commitId || 'def456newcommit', message: 'new' },
           createdAt: new Date().toISOString(),
         };
         state.deploys.unshift(deploy);
         return json(201, deploy);
       }
 
-      // Health do serviço
       if (p === '/health') return json(200, { ok: true });
 
-      // Broker
-      if (p === '/broker/health') return json(200, { ok: true, custody: 'mock' });
+      // Broker MOCK (contrato do custodiante; broker real sem endpoint)
+      if (p === '/broker/health') return options.brokerHealthEmpty ? json(200, undefined) : json(200, { ok: true, custody: 'mock', serviceId: BROKER_ID, consumer: 'kaizen-ci-broker', version: 'render-api-key-current', custodian: 'custodiante-mock' });
       if (p === '/broker/new-health') {
         return options.brokerNewHealthOk === false
           ? json(503, { ok: false })
-          : json(200, { ok: true, custody: 'mock-new' });
+          : options.brokerNewHealthAnonymous ? json(200, { ok: true }) : json(200, { ok: true, custody: 'mock-new', serviceId: BROKER_ID, consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' });
       }
       if (p === '/broker/rotate' && req.method === 'POST') {
         state.brokerRotated = true;
-        return json(200, { rotated: true, newHealthUrl: `${base}/broker/new-health` });
+        return json(200, options.rotateNoNewHealth ? { rotated: true } : { rotated: true, newHealthUrl: `${base}/broker/new-health` });
       }
       if (p === '/broker/revoke' && req.method === 'POST') {
         state.brokerRevoked = true;
@@ -110,27 +183,83 @@ export async function startMock(options = {}) {
   const base = `http://127.0.0.1:${server.address().port}`;
   state.service.serviceDetails.url = `${base}/health`;
 
+  // Fixtures de identidade/autorização (chaves efêmeras em tmp)
+  const tmp = mkdtempSync(join(tmpdir(), 'agk-mock-'));
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const appKeyPath = join(tmp, 'app.pem');
+  writeFileSync(appKeyPath, rsa.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const gov = generateKeyPairSync('ed25519');
+  const governancePrivateKeyPem = gov.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const govPubPath = join(tmp, 'governance.pub.pem');
+  writeFileSync(govPubPath, gov.publicKey.export({ type: 'spki', format: 'pem' }));
+
+  const authDir = join(tmp, 'authorizations'); const attDir = join(tmp, 'attestations');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(authDir); mkdirSync(attDir);
+  const approvers = ['governanca', 'cyber'];
+  const writeJson = (dir, name, obj) => { const path = join(dir, name); writeFileSync(path, JSON.stringify(obj, null, 2)); return path; };
+  const binding = { workspaceId: 'tea-mock', identity: { appId: 999, installationId: 4242, accountLogin: 'kaizen-OS' } };
+  const auth = (name, payload) => writeJson(authDir, name, signAuthorization({ approvers, expiresAt: in2h(), ...binding, ...payload }, governancePrivateKeyPem));
+  auth('rebind-pilot-kaizen.json', {
+    decisionId: 'MOCK-DEC-1', action: 'rebind', serviceId: PILOT_ID,
+    from: { repo: 'https://github.com/vkb-lab/kaizen-prisma', branch: 'main' },
+    to: { repo: 'https://github.com/kaizen-OS/kaizen-prisma', branch: 'main', gitCredentials: 'kaizen-OS', sha: 'def456newcommit' },
+    deploy: true, revoke: false,
+  });
+  auth('rebind-pilot-back.json', {
+    decisionId: 'MOCK-DEC-2', action: 'rebind', serviceId: PILOT_ID,
+    from: { repo: 'https://github.com/kaizen-OS/kaizen-prisma', branch: 'main' },
+    to: { repo: 'https://github.com/vkb-lab/kaizen-prisma', branch: 'main', gitCredentials: 'vkb-lab', sha: 'def456newcommit' },
+    deploy: true, revoke: false,
+  });
+  auth('credentials-pilot.json', {
+    decisionId: 'MOCK-DEC-3', action: 'credentials', serviceId: PILOT_ID,
+    from: { repo: 'https://github.com/vkb-lab/kaizen-prisma', branch: 'main', gitCredentials: 'vkb-lab' },
+    to: { repo: 'https://github.com/kaizen-OS/kaizen-prisma', branch: 'main', gitCredentials: 'kaizen-OS', sha: 'def456newcommit' },
+    deploy: false, revoke: false,
+  });
+  auth('broker-rotate.json', { decisionId: 'MOCK-DEC-4', action: 'broker-rotate', serviceId: BROKER_ID, from: { credential: 'render-api-key-current' }, to: { credential: 'render-api-key-substitute' }, substitute: { consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' }, deploy: false, revoke: false });
+  auth('broker-revoke.json', { decisionId: 'MOCK-DEC-5', action: 'broker-revoke', serviceId: BROKER_ID, from: { credential: 'render-api-key-current' }, to: { credential: 'render-api-key-revoked' }, substitute: { consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' }, deploy: false, revoke: true });
+
+  const att = (name, payload) => writeJson(attDir, name, signAttestation({ actor: 'operador-dashboard-mock', at: new Date().toISOString(), expiresAt: in2h(), step: 'Dashboard > Settings do serviço > atualizar Git credentials', ...payload }, governancePrivateKeyPem));
+  att('pilot-to-kaizen.json', { serviceId: PILOT_ID, fromCredential: 'vkb-lab', toCredential: 'kaizen-OS' });
+  att('pilot-to-vkb.json', { serviceId: PILOT_ID, fromCredential: 'kaizen-OS', toCredential: 'vkb-lab' });
+  att('broker-substitute.json', { serviceId: BROKER_ID, fromCredential: 'render-api-key-current', toCredential: 'render-api-key-substitute', actor: 'custodiante-mock', step: 'rotação assistida da chave', ...{ consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' } });
+  att('broker-revoked.json', { serviceId: BROKER_ID, fromCredential: 'render-api-key-current', toCredential: 'render-api-key-revoked', actor: 'custodiante-mock', step: 'revogação assistida da chave antiga' });
+
   const env = {
     ...process.env,
     RENDER_API_KEY: 'render-test-secret-key-123',
     RENDER_API_BASE: `${base}/render/v1`,
-    GITHUB_TOKEN: 'ghs_testsecretinstallationtoken',
+    GITHUB_TOKEN: 'ghs_testsecret',
     GITHUB_API_BASE: `${base}/github`,
+    GITHUB_APP_ID: '999',
+    GITHUB_APP_PRIVATE_KEY_PATH: appKeyPath,
+    GITHUB_INSTALLATION_ID: '4242',
+    GITHUB_IDENTITY_TYPE: 'github-app-installation',
+    GOVERNANCE_PUBLIC_KEY_PATH: govPubPath,
+    AUTHORIZATION_DIR: authDir,
+    ATTESTATION_DIR: attDir,
+    RENDER_GITHUB_APP_JWT: 'mock-render-app-jwt',
     BROKER_HEALTH_URL: `${base}/broker/health`,
     BROKER_ROTATE_URL: `${base}/broker/rotate`,
     BROKER_REVOKE_URL: `${base}/broker/revoke`,
   };
-  delete env.GITHUB_IDENTITY_TYPE;
   delete env.GITHUB_IDENTITY_LOGIN;
+  delete env.BROKER_NEW_HEALTH_URL;
+  delete env.BROKER_SUBSTITUTE_RENDER_API_KEY;
+  delete env.BROKER_SUBSTITUTE_GITHUB_TOKEN;
 
   return {
-    state, base, env,
+    state, base, env, authDir, attDir, governancePrivateKeyPem,
+    signAuthorization: (payload) => signAuthorization({ approvers, expiresAt: in2h(), ...payload }, governancePrivateKeyPem),
+    signAttestation: (payload) => signAttestation({ actor: 'operador-dashboard-mock', at: new Date().toISOString(), expiresAt: in2h(), ...payload }, governancePrivateKeyPem),
+    writeJson,
     writes: () => state.requests.filter((r) => ['POST', 'PATCH', 'PUT', 'DELETE'].includes(r.method)),
     close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }),
   };
 }
 
-// Spawn assíncrono: o mock vive neste processo, spawnSync travaria o event loop.
 export function runCli(args, env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], { env });

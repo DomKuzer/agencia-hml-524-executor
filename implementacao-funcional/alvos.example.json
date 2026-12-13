@@ -1,1 +1,15 @@
-{"_comentario":"Exemplo SEM segredos e SEM IDs inventados. Preencha id/repo/branch com a lista nominal sanitizada aprovada. Um serviço por vez; piloto primeiro.","ownerId":"","services":[{"_nota":"piloto U2 (HML, autoDeploy off, sem disco) — preencher antes de qualquer --live","branch":"","deploy":false,"healthUrl":"","id":"","name":"kaizen-krepair-r2-hml-preview","repo":""}]}
+{
+  "_comentario": "Exemplo de config do operador SEM segredos. A allowlist nominal vigente é alvos-16.json (16 serviços, checkpoint PR #524 7663811924); live fora dela é recusado e repo/branch alvo só via autorização assinada.",
+  "ownerId": "",
+  "services": [
+    {
+      "_nota": "piloto U2 (HML, autoDeploy off, sem disco) — preencher antes de qualquer --live",
+      "branch": "",
+      "deploy": false,
+      "healthUrl": "",
+      "id": "",
+      "name": "kaizen-krepair-r2-hml-preview",
+      "repo": ""
+    }
+  ]
+}

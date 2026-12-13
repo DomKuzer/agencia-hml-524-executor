@@ -3,12 +3,14 @@ import { readFileSync, existsSync } from 'node:fs';
 // Config de alvos: JSON sem segredos. Qualquer campo sensível com valor
 // aborta — segredo só via env/broker, nunca em arquivo.
 const SECRET_KEY_RE = /(token|password|passwd|secret|api[_-]?key|private[_-]?key|credential)/i;
+// Campos nominais de Git Credentials (login da conta, não segredo).
+const NON_SECRET_KEYS = new Set(['gitCredentials', 'gitCredentialsAtual', 'toCredential', 'fromCredential']);
 
 export function assertNoSecretsInConfig(obj, path = '') {
   if (obj == null || typeof obj !== 'object') return;
   for (const [key, value] of Object.entries(obj)) {
     const here = path ? `${path}.${key}` : key;
-    if (SECRET_KEY_RE.test(key) && typeof value === 'string' && value.trim() !== '') {
+    if (!NON_SECRET_KEYS.has(key) && SECRET_KEY_RE.test(key) && typeof value === 'string' && value.trim() !== '') {
       throw new Error(`CONFIG_SECRET_FORBIDDEN: campo sensível com valor em ${here}. Segredos só via env/broker.`);
     }
     if (typeof value === 'string' && /\b(gh[pousr]_|github_pat_|-----BEGIN)/.test(value)) {
@@ -49,6 +51,18 @@ export function envConfig(env = process.env) {
     brokerRevokeUrl: env.BROKER_REVOKE_URL || '',
     brokerNewHealthUrl: env.BROKER_NEW_HEALTH_URL || '',
     brokerToken: env.BROKER_TOKEN || '',
+    authorizationPath: env.AUTHORIZATION_PATH || '',
+    authorizationDir: env.AUTHORIZATION_DIR || '',
+    attestationPath: env.ATTESTATION_PATH || '',
+    attestationDir: env.ATTESTATION_DIR || '',
+    governancePublicKey: env.GOVERNANCE_PUBLIC_KEY || '',
+    governancePublicKeyPath: env.GOVERNANCE_PUBLIC_KEY_PATH || '',
+    githubRepositoryIds: (env.GITHUB_REPOSITORY_IDS || '').split(',').map((x) => x.trim()).filter(Boolean).map(Number),
+    expectedOwnerId: env.EXPECTED_OWNER_ID || env.RENDER_OWNER_ID || '',
+    substituteRenderApiKey: env.BROKER_SUBSTITUTE_RENDER_API_KEY || '',
+    substituteGithubToken: env.BROKER_SUBSTITUTE_GITHUB_TOKEN || '',
+    substituteGithubRepo: env.BROKER_SUBSTITUTE_GITHUB_REPO || '',
+    renderGithubAppJwt: env.RENDER_GITHUB_APP_JWT || '',
     receiptPath: env.RECEIPT_PATH || 'agencia-k-receipts.jsonl',
   };
 }

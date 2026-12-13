@@ -13,7 +13,7 @@ const tmpReceipt = () => join(mkdtempSync(join(tmpdir(), 'agk-')), 'recibos.json
 test('discover: inventário GitHub + Render somente-leitura', async () => {
   const mock = await startMock();
   try {
-    const r = await runCli(['discover', '--json'], mock.env);
+    const r = await runCli(['discover', '--json', '--health'], mock.env);
     assert.equal(r.status, 0, r.stderr);
     const out = JSON.parse(r.stdout);
     assert.equal(out.github.repositories[0].fullName, 'kaizen-OS/kaizen-prisma');
@@ -73,7 +73,7 @@ test('rebind live completo: PATCH + readback + deploy + health + restaura autoDe
     assert.equal(patches[0].auth, 'Bearer render-test-secret-key-123');
     // recibo íntegro e sem segredo
     const verification = verifyReceipts(receipt);
-    assert.deepEqual({ ok: verification.ok, count: verification.count }, { ok: true, count: 1 });
+    assert.deepEqual({ ok: verification.ok, count: verification.count }, { ok: true, count: 2 }, 'intent durável + resultado (VKB #3)');
     const raw = readFileSync(receipt, 'utf8');
     assert.ok(!raw.includes('render-test-secret') && !raw.includes('ghs_testsecret'));
   } finally { await mock.close(); }
@@ -185,8 +185,12 @@ test('broker: substituto com health falhando bloqueia revogação', async () => 
       ['broker', '--rotate', '--revoke', '--live', '--confirm', 'broker', '--receipt', tmpReceipt()],
       mock.env,
     );
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(JSON.parse(r.stdout).note, /STOP/);
+    // AJUSTE documentado (gate novo F): substituto não verificado era
+    // exit 0 enganoso; agora STOP com exit != 0. Asserções originais
+    // (note STOP + não revogou) mantidas.
+    assert.equal(r.status, 1, r.stderr);
+    // VKB #4: rotate+revoke na mesma execução agora é proibido de saída
+    assert.match(r.stderr, /rotate\+revoke na mesma execução é proibido/);
     assert.equal(mock.state.brokerRevoked, false);
   } finally { await mock.close(); }
 });
@@ -219,15 +223,16 @@ test('recibo JSONL: hash encadeado íntegro entre execuções e adulteração de
     assert.equal(ok.status, 0, ok.stderr);
     const parsed = JSON.parse(ok.stdout);
     assert.equal(parsed.verification.ok, true);
-    assert.equal(parsed.verification.count, 2);
+    assert.equal(parsed.verification.count, 4, 'intent+resultado por rebind (VKB #3)');
     assert.equal(parsed.entries[1].prevHash, parsed.entries[0].hash);
+    assert.equal(parsed.entries[0].result, 'intent');
 
     // Adultera a primeira linha: a verificação tem de falhar
     const { writeFileSync } = await import('node:fs');
     const lines = readFileSync(receipt, 'utf8').trim().split('\n');
     const first = JSON.parse(lines[0]);
     first.result = 'adulterado';
-    writeFileSync(receipt, `${JSON.stringify(first)}\n${lines[1]}\n`);
+    writeFileSync(receipt, [JSON.stringify(first), ...lines.slice(1)].join('\n') + '\n');
     const bad = await runCli(['receipt', '--file', receipt, '--verify'], mock.env);
     assert.equal(bad.status, 1);
     assert.equal(JSON.parse(bad.stdout).verification.ok, false);

@@ -6,15 +6,20 @@ import { createInterface } from 'node:readline/promises';
 import { envConfig, loadConfig, findTarget } from './config.mjs';
 import { HttpClient } from './http.mjs';
 import { discover, discoverTable } from './discover.mjs';
-import { runRebind } from './rebind.mjs';
+import { runRebind, reconcileRebind } from './rebind.mjs';
 import { runBroker } from './broker.mjs';
-import { readReceipts, verifyReceipts } from './receipt.mjs';
+import { readReceipts, verifyReceipts, readAnchor } from './receipt.mjs';
 import { redact } from './redact.mjs';
+import { runCredentials, qualify16 } from './git-credentials.mjs';
+import { loadAlvos16 } from './alvos.mjs';
+import { signAuthorization, verifyAuthorization, loadPublicKey, pemFromEnvValue } from './authorization.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 const HELP = `agencia-k-transition — transição Git Render (dry-run por padrão)
 
 Comandos:
-  discover [--config alvos.json] [--owner-id ID] [--no-health] [--json]
+  discover [--config alvos.json] [--owner-id ID] [--health] [--allow-mint] [--json]
+      Padrão: sem health e sem mint (nenhum POST).
       Inventário somente-leitura: GitHub (repos/permissões da instalação)
       + Render (serviços, repo/branch/autoDeploy, último deploy/commit, health).
 
@@ -25,13 +30,33 @@ Comandos:
       Opções: --deploy --clear-cache --health --health-url URL
               --keep-autodeploy --leave-autodeploy-off --verify-github
               --config alvos.json --receipt arquivo.jsonl
+              --authorization arq.json --attestation arq.json
+              --to-credential login --expected-owner-id ID
+      Live exige allowlist dos 16 + autorização assinada Governança+Cyber
+      + identidade GitHub App provada + prova de Git Credentials.
               --timeout-ms N --poll-ms N
               --live --confirm <nome-do-serviço>   (sem --live = dry-run)
 
-  broker [--rotate] [--revoke] [--live --confirm broker] [--receipt arq]
-      Sem flags: verifica custódia (BROKER_HEALTH_URL) somente-leitura.
-      --rotate --live: rotaciona e verifica health do substituto.
-      --revoke --live: só com substituto verificado; sem isso recusa.
+  broker [--real] [--rotate] [--revoke] [--assisted] [--live --confirm broker]
+      --real: adaptador real somente-leitura (kaizen-ci-broker via Render
+      API; broker real NÃO tem endpoint publicado).
+      BROKER_*_URL é contrato MOCK/do custodiante. --revoke --live: só com
+      substituto verificado por teste funcional + autorização assinada.
+
+  credentials plan|verify --service <id|nome> --repo <url> [--branch b]
+              [--to-credential login] [--attestation arq]
+              [--live --confirm <nome> --authorization arq]
+      Plano/verificação da troca de Git Deployment Credentials (passo
+      Dashboard assistido; SEM endpoint API). --live só registra o
+      atestado+provas no recibo, nenhuma escrita no Render.
+
+  authorize sign --payload arq.json [--out arq.json]
+      Assina autorização Ed25519. Chave privada SÓ de
+      GOVERNANCE_PRIVATE_KEY_PATH/GOVERNANCE_PRIVATE_KEY (do Governança,
+      nunca gravada). Payload: decisionId, action, serviceId, from, to,
+      deploy, revoke, approvers, expiresAt.
+  authorize verify --artifact arq.json
+      Verifica assinatura/validade/approvers com GOVERNANCE_PUBLIC_KEY(_PATH).
 
   receipt [--file arquivo.jsonl] [--verify] [--tail N]
       Mostra/verifica a cadeia de hashes do recibo JSONL append-only.
@@ -84,7 +109,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const result = await discover({
         cfg, http, config,
         ownerId: args['owner-id'] || '',
-        health: !args['no-health'],
+        health: Boolean(args.health),
+        allowMint: Boolean(args['allow-mint']),
       });
       if (args.json) console.log(JSON.stringify(result, null, 2));
       else {
@@ -117,6 +143,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         timeoutMs: args['timeout-ms'] ? Number(args['timeout-ms']) : undefined,
         pollMs: args['poll-ms'] ? Number(args['poll-ms']) : undefined,
         ownerId: args['owner-id'] || config.ownerId || '',
+        authorizationPath: typeof args.authorization === 'string' ? args.authorization : '',
+        attestationPath: typeof args.attestation === 'string' ? args.attestation : '',
+        expectedOwnerId: args['expected-owner-id'] || '',
+        toCredential: typeof args['to-credential'] === 'string' ? args['to-credential'] : '',
       });
       console.log(JSON.stringify(result, null, 2));
       return 0;
@@ -130,9 +160,62 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         live: Boolean(args.live),
         confirm: typeof args.confirm === 'string' ? args.confirm : '',
         receiptPath,
+        real: Boolean(args.real),
+        assisted: Boolean(args.assisted),
+        authorizationPath: typeof args.authorization === 'string' ? args.authorization : '',
+        attestationPath: typeof args.attestation === 'string' ? args.attestation : '',
       });
       console.log(JSON.stringify(result, null, 2));
       return 0;
+    }
+
+    if (command === 'credentials') {
+      const mode = args._[1] || 'plan';
+      if (mode === 'qualify') { console.log(JSON.stringify(qualify16(loadAlvos16()), null, 2)); return 0; }
+      if (!['plan', 'verify'].includes(mode)) { console.error('Uso: credentials plan|verify|qualify'); return 2; }
+      const result = await runCredentials({
+        cfg, http, env, mode,
+        serviceRef: args.service, repo: args.repo, branch: args.branch || 'main',
+        toCredential: typeof args['to-credential'] === 'string' ? args['to-credential'] : '',
+        live: Boolean(args.live),
+        confirm: typeof args.confirm === 'string' ? args.confirm : '',
+        receiptPath,
+        authorizationPath: typeof args.authorization === 'string' ? args.authorization : '',
+        attestationPath: typeof args.attestation === 'string' ? args.attestation : '',
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return mode === 'verify' && !result.verified ? 1 : 0;
+    }
+
+    if (command === 'reconcile') {
+      const result = await reconcileRebind({ cfg, http, serviceRef: args.service, receiptPath });
+      console.log(JSON.stringify(result, null, 2));
+      return 0;
+    }
+
+    if (command === 'authorize') {
+      const sub = args._[1];
+      if (sub === 'sign') {
+        if (!args.payload) { console.error('Uso: authorize sign --payload arq.json [--out arq.json]'); return 2; }
+        const payload = JSON.parse(readFileSync(args.payload, 'utf8'));
+        const priv = env.GOVERNANCE_PRIVATE_KEY_PATH
+          ? readFileSync(env.GOVERNANCE_PRIVATE_KEY_PATH, 'utf8')
+          : pemFromEnvValue(env.GOVERNANCE_PRIVATE_KEY || '');
+        if (!priv) { console.error('ERRO: GOVERNANCE_PRIVATE_KEY_PATH/GOVERNANCE_PRIVATE_KEY ausente (chave só do Governança, nunca gravada).'); return 1; }
+        const artifact = signAuthorization(payload, priv);
+        if (args.out) writeFileSync(args.out, `${JSON.stringify(artifact, null, 2)}\n`, { mode: 0o600 });
+        console.log(JSON.stringify(artifact, null, 2));
+        return 0;
+      }
+      if (sub === 'verify') {
+        if (!args.artifact) { console.error('Uso: authorize verify --artifact arq.json'); return 2; }
+        const artifact = JSON.parse(readFileSync(args.artifact, 'utf8'));
+        const v = verifyAuthorization(artifact, loadPublicKey(cfg), {});
+        console.log(JSON.stringify({ artifact: { decisionId: artifact.decisionId, action: artifact.action, serviceId: artifact.serviceId, expiresAt: artifact.expiresAt }, ...v }, null, 2));
+        return v.ok ? 0 : 1;
+      }
+      console.error('Uso: authorize sign|verify');
+      return 2;
     }
 
     if (command === 'receipt') {
@@ -140,8 +223,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const entries = readReceipts(receiptPath);
       const tail = args.tail ? Number(args.tail) : entries.length;
       console.log(JSON.stringify({
-        file: receiptPath, verification,
-        entries: entries.slice(-tail),
+        file: receiptPath, verification, anchor: readAnchor(receiptPath),
+        entries: args.anchor ? [] : entries.slice(-tail),
       }, null, 2));
       return verification.ok ? 0 : 1;
     }

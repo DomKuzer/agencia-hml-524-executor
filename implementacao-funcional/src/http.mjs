@@ -41,7 +41,10 @@ export class HttpClient {
       if (err.name === 'AbortError') {
         throw new Error(`Timeout ${method} ${url}`);
       }
-      throw new Error(redact(err.message, this.env));
+      const wrapped = new Error(redact(err.message, this.env));
+      if (err.status) wrapped.status = err.status;
+      if (err.data !== undefined) wrapped.data = err.data;
+      throw wrapped;
     } finally {
       clearTimeout(timer);
     }

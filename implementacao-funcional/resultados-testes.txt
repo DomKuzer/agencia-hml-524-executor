@@ -1,27 +1,64 @@
-# agencia-k-transition — resultados dos testes (node --test, mocks locais HTTP)
-# node v24.22.1 — 2026-12-13T01:49:19+00:00
-✔ discover: inventário GitHub + Render somente-leitura (276.67034ms)
-✔ rebind dry-run (padrão): mostra plano exato e NÃO escreve (192.224288ms)
-✔ rebind live completo: PATCH + readback + deploy + health + restaura autoDeploy + recibo (219.025617ms)
-✔ divergência no readback → STOP + rollback verificado (202.790917ms)
-✔ deploy falhando → rollback para a origem anterior (208.030566ms)
-✔ recusa identidade pessoal e Luciana como automação (331.683162ms)
-✔ recusa live sem confirmação digitada do nome do serviço (386.286799ms)
-✔ broker: sem substituto verificado recusa revogar (EARLY_REVOCATION) (123.632386ms)
-✔ broker: rotação verifica substituto antes; revogação separada depois (387.18799ms)
-✔ broker: substituto com health falhando bloqueia revogação (192.413221ms)
-✔ broker sem endpoint configurado reporta ausência sem inventar (101.081643ms)
-✔ recibo JSONL: hash encadeado íntegro entre execuções e adulteração detectada (584.438337ms)
-✔ mintAppJwt: JWT RS256 válido para o GitHub App (27.304032ms)
-✔ redact: tokens de env e padrões conhecidos nunca vazam (0.986097ms)
-✔ config com segredo é recusada; exemplo limpo passa (1.379116ms)
-✔ parseGitHubRepoUrl (1.348971ms)
-ℹ tests 16
+# agencia-k-transition — resultados dos testes (mocks locais HTTP, rotulados MOCK)
+# node v24.22.1 — 2026-12-13T11:33:36Z
+# comando: npm test
+
+> agencia-k-transition@1.0.0 test
+> node --test tests/*.test.mjs
+
+✔ A alvos-16: schema válido, 16 ids únicos, piloto U2, branch null onde ausente (5.153106ms)
+✔ A discover faz diff alvos-16 × inventário (902.221652ms)
+✔ A live fora da allowlist / id divergente é recusado sem escrita Render (775.174453ms)
+✔ D autorização: sem artefato live é recusado (604.487986ms)
+✔ D autorização: expirada, escopo errado, assinatura inválida e nonce replay recusados (187.750395ms)
+✔ D authorize sign/verify via CLI (chave privada só de env) (632.856316ms)
+✔ C PAT pessoal com env mentindo tipo App é recusado (782.735904ms)
+✔ C sem GitHub App não há prova de identidade para live (621.863321ms)
+✔ C instalação em conta User / com escrita / Luciana é recusada (2062.002905ms)
+✔ C mint é escopado (repository_ids + permissions read) e prova vai ao recibo (541.730466ms)
+✔ C owner Render divergente do esperado é STOP (481.325819ms)
+✔ B credentials plan: baseline kaizen-OS sem Render app = bloqueado, sem inventar (877.07576ms)
+✔ B credentials verify+live registra atestado no recibo sem escrita Render (448.52912ms)
+✔ B rebind sem atestado de credencial é STOP antes do PATCH (309.175234ms)
+✔ B campo de credencial exposto divergente é STOP (PATCH não troca credencial) (260.25575ms)
+✔ B mock fiel: PATCH sem credencial com acesso => deploy falha => STOP+rollback (282.228919ms)
+✔ E poll só pelo deployId exato (outro deploy live não prova o nosso) (72.436801ms)
+✔ E commit do deploy divergente do SHA da branch alvo => rollback (278.729405ms)
+✔ E PATCH com erro após aplicar é reconciliado via GET (281.176979ms)
+✔ E readback com atraso eventual passa no retry curto (268.968861ms)
+✔ F broker --real: somente leitura, presença de env por nome, sem valor (256.033141ms)
+✔ F health 2xx vazio não verifica; health antigo não é substituto (286.366931ms)
+✔ F substituto funcional: nova chave lê workspace Render antes de revogar (369.461643ms)
+✔ F broker live sem autorização assinada é recusado (314.349412ms)
+✔ F revogação assistida com atestado assinado, sem endpoint inventado (230.512064ms)
+✔ discover: inventário GitHub + Render somente-leitura (792.532963ms)
+✔ rebind dry-run (padrão): mostra plano exato e NÃO escreve (525.562423ms)
+✔ rebind live completo: PATCH + readback + deploy + health + restaura autoDeploy + recibo (591.950062ms)
+✔ divergência no readback → STOP + rollback verificado (797.669244ms)
+✔ deploy falhando → rollback para a origem anterior (715.910928ms)
+✔ recusa identidade pessoal e Luciana como automação (894.453249ms)
+✔ recusa live sem confirmação digitada do nome do serviço (1203.364467ms)
+✔ broker: sem substituto verificado recusa revogar (EARLY_REVOCATION) (676.914021ms)
+✔ broker: rotação verifica substituto antes; revogação separada depois (827.868713ms)
+✔ broker: substituto com health falhando bloqueia revogação (474.416966ms)
+✔ broker sem endpoint configurado reporta ausência sem inventar (220.161044ms)
+✔ recibo JSONL: hash encadeado íntegro entre execuções e adulteração detectada (1187.410024ms)
+✔ mintAppJwt: JWT RS256 válido para o GitHub App (103.526988ms)
+✔ redact: tokens de env e padrões conhecidos nunca vazam (1.014123ms)
+✔ config com segredo é recusada; exemplo limpo passa (1.417578ms)
+✔ parseGitHubRepoUrl (1.437428ms)
+✔ VKB1 qualify: matriz 16 serviços, 5 repos, bloqueios e alternativa image-backed (493.228508ms)
+✔ VKB2 autorização sem workspace/identidade/SHA ou divergente é recusada (603.46509ms)
+✔ VKB3 timeout de deploy: uncertain, nenhum rollback mutante, intent durável, reconcile lê (1594.089163ms)
+✔ VKB3 deploy forward e rollback fixam SHA (commitId), nunca branch latest (984.808352ms)
+✔ VKB4 broker: rotate+revoke juntos proibido; health anônimo e sem proveniência não revogam (1604.148315ms)
+✔ VKB5 recibo: truncamento/recriação detectado pela âncora; append recusado (6.854001ms)
+✔ VKB5 discover padrão: nenhum POST (sem mint) e sem health (611.199272ms)
+ℹ tests 48
 ℹ suites 0
-ℹ pass 16
+ℹ pass 48
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 3404.887317
+ℹ duration_ms 12506.599997
 EXIT=0
