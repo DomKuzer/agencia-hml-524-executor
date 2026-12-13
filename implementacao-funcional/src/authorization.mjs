@@ -1,4 +1,4 @@
-import { sign as cryptoSign, verify as cryptoVerify, randomUUID } from 'node:crypto';
+import { sign as cryptoSign, verify as cryptoVerify, randomUUID, createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonical, readReceipts } from './receipt.mjs';
@@ -37,10 +37,55 @@ export function signAttestation(payload, privateKeyPem) {
 export function verifySigned(artifact, publicKeyPem) {
   if (!artifact || typeof artifact !== 'object' || !artifact.signature) return false;
   if (!publicKeyPem) return false;
-  const { signature, ...body } = artifact;
+  const { signature, cyberCountersignature, ...body } = artifact;
   try {
     return cryptoVerify(null, Buffer.from(canonical(body)), publicKeyPem, Buffer.from(signature, 'base64'));
   } catch { return false; }
+}
+
+// Contra-assinatura Cyber INDEPENDENTE (convergência #2): approvers são
+// strings assinadas pela mesma chave e não provam duas decisões. Live
+// exige (a) contra-assinatura Ed25519 da Cyber sobre o artefato da
+// Governança, ou (b) cyberOpinion {checkpointId, sha256} idêntico ao
+// parecer imutável pinado na raiz de confiança (Event Bridge One,
+// PR #524). Sem um dos dois, strings não autorizam.
+export function countersignAuthorization(artifact, cyberPrivateKeyPem, { checkpointId = null } = {}) {
+  const { cyberCountersignature, ...body } = artifact;
+  const signature = cryptoSign(null, Buffer.from(canonical(body)), cyberPrivateKeyPem).toString('base64');
+  return { ...artifact, cyberCountersignature: { by: 'cyber', checkpointId, signature } };
+}
+export function verifyCountersignature(artifact, cyberPublicKeyPem) {
+  const cs = artifact?.cyberCountersignature;
+  if (!cs?.signature || !cyberPublicKeyPem) return false;
+  const { cyberCountersignature, ...body } = artifact;
+  try {
+    return cryptoVerify(null, Buffer.from(canonical(body)), cyberPublicKeyPem, Buffer.from(cs.signature, 'base64'));
+  } catch { return false; }
+}
+
+// Raiz de confiança fixada FORA do executor: arquivo do custodiante
+// {governancePublicKey, cyberPublicKey, cyberOpinion{checkpointId,
+// sha256}, anchorCustodian} cujo SHA-256 tem de conferir com o pin
+// publicado em checkpoint imutável (TRUST_ROOT_SHA256). Chave pública
+// solta configurável pelo executor não é âncora.
+export function loadTrustRoot(cfg) {
+  if (!cfg.trustRootPath) return null;
+  const raw = readFileSync(cfg.trustRootPath, 'utf8');
+  const fingerprint = createHash('sha256').update(raw).digest('hex');
+  if (!cfg.trustRootSha256) {
+    throw new Error('TRUST_ROOT_UNPINNED: TRUST_ROOT_PATH sem TRUST_ROOT_SHA256 (fingerprint publicado em checkpoint). STOP.');
+  }
+  if (fingerprint !== cfg.trustRootSha256.toLowerCase()) {
+    throw new Error(`TRUST_ROOT_FINGERPRINT_MISMATCH: arquivo ${fingerprint} ≠ pin ${cfg.trustRootSha256}. STOP.`);
+  }
+  const root = JSON.parse(raw);
+  if (!root.governancePublicKey || !root.cyberPublicKey) {
+    throw new Error('TRUST_ROOT_INVALID: governancePublicKey e cyberPublicKey são obrigatórias na raiz de confiança.');
+  }
+  return { ...root, fingerprint };
+}
+export function evidenceOpts(cfg) {
+  return { externalAnchorDir: cfg.evidenceAnchorDir || '', genesisDecisionId: cfg.evidenceGenesisDecisionId || '' };
 }
 
 function sideMatches(expected, actual) {
@@ -50,6 +95,9 @@ function sideMatches(expected, actual) {
   if (expected.branch && expected.branch !== actual?.branch) return false;
   if (expected.gitCredentials && expected.gitCredentials !== actual?.gitCredentials) return false;
   if (expected.credential && expected.credential !== actual?.credential) return false;
+  if (expected.credentialId && expected.credentialId !== actual?.credentialId) return false;
+  if (expected.installationId && Number(expected.installationId) !== Number(actual?.installationId)) return false;
+  if (expected.repoId && Number(expected.repoId) !== Number(actual?.repoId)) return false;
   return true;
 }
 
@@ -58,7 +106,8 @@ function sideMatches(expected, actual) {
 export function verifyAuthorization(artifact, publicKeyPem, {
   action, serviceId, from = null, to = null, deploy = false, revoke = false,
   workspaceId = null, identity = null, sha = null, substitute = null,
-  now = new Date(), receipts = [],
+  now = new Date(), receipts = [], trustRoot = null, executor = null,
+  requireRecovery = false,
 } = {}) {
   const errors = [];
   if (!artifact) return { ok: false, errors: ['AUTHORIZATION_MISSING: nenhum artefato de autorização fornecido'] };
@@ -89,6 +138,25 @@ export function verifyAuthorization(artifact, publicKeyPem, {
       if (!as[k] || as[k] !== substitute[k]) errors.push(`AUTHORIZATION_SUBSTITUTE: substitute.${k} ausente/divergente`);
     }
   }
+  if (trustRoot) {
+    if (!publicKeyPem || publicKeyPem.trim() !== String(trustRoot.governancePublicKey).trim()) {
+      errors.push('TRUST_ROOT_KEY_MISMATCH: chave da Governança não é a da raiz de confiança pinada');
+    }
+    const countersigned = verifyCountersignature(artifact, trustRoot.cyberPublicKey);
+    const opinion = artifact.cyberOpinion || {};
+    const opinionPinned = Boolean(trustRoot.cyberOpinion?.checkpointId
+      && Number(opinion.checkpointId) === Number(trustRoot.cyberOpinion.checkpointId)
+      && opinion.sha256 && opinion.sha256 === trustRoot.cyberOpinion.sha256);
+    if (!countersigned && !opinionPinned) {
+      errors.push('AUTHORIZATION_CYBER_UNPROVEN: sem contra-assinatura Cyber válida nem cyberOpinion idêntico ao parecer imutável pinado; approvers (strings) não provam decisão independente');
+    }
+    if (executor && artifact.executor !== executor) {
+      errors.push(`AUTHORIZATION_EXECUTOR: executor nominal ${artifact.executor || '(ausente)'} ≠ ${executor}`);
+    }
+    if (requireRecovery && artifact.recovery?.deploy !== true) {
+      errors.push('AUTHORIZATION_RECOVERY: recuperação (deploy de rollback) não autorizada explicitamente no artefato');
+    }
+  }
   const approvers = (artifact.approvers || []).map(normalizeApprover);
   if (!approvers.includes('governanca')) errors.push('AUTHORIZATION_APPROVERS: Governança não consta nos approvers');
   if (!approvers.includes('cyber')) errors.push('AUTHORIZATION_APPROVERS: Cyber não consta nos approvers');
@@ -104,7 +172,7 @@ export function verifyAuthorization(artifact, publicKeyPem, {
   return { ok: errors.length === 0, errors };
 }
 
-export function verifyAttestation(attestation, publicKeyPem, { serviceId, toCredential, consumer = null, version = null, custodian = null, now = new Date() } = {}) {
+export function verifyAttestation(attestation, publicKeyPem, { serviceId, toCredential, consumer = null, version = null, custodian = null, now = new Date(), strict = null } = {}) {
   const errors = [];
   if (!attestation) return { ok: false, errors: ['ATTESTATION_MISSING: passo assistido (Dashboard) sem atestado assinado'] };
   if (!publicKeyPem) errors.push('ATTESTATION_NO_PUBLIC_KEY: chave pública não configurada');
@@ -119,6 +187,26 @@ export function verifyAttestation(attestation, publicKeyPem, { serviceId, toCred
   if (!attestation.at) errors.push('ATTESTATION_INVALID: at (quando) ausente');
   const expires = Date.parse(attestation.expiresAt || '');
   if (Number.isFinite(expires) && now.getTime() > expires) errors.push('ATTESTATION_EXPIRED: atestado expirado');
+  // Atestado ESTRITO (convergência #1/#2): passo Dashboard só prova com
+  // vínculo completo — decisão, workspace, serviço, repo ID/branch/SHA,
+  // identidade real (conta/credencial/instalação), estado anterior e
+  // alvo, validade obrigatória e recuperação. Sem isso, reaproveitável.
+  if (strict) {
+    if (!Number.isFinite(expires)) errors.push('ATTESTATION_STRICT: expiresAt obrigatório e válido');
+    const required = ['decisionId', 'workspaceId', 'serviceId', 'repoId', 'repoFullName', 'branch', 'credentialId', 'installationId', 'providerAccountId', 'providerAccountLogin', 'providerAccountType', 'repositorySelection', 'repoAccess', 'previousCredentialId', 'recoveryControl'];
+    for (const k of required) {
+      if (attestation[k] == null || attestation[k] === '') errors.push(`ATTESTATION_STRICT: ${k} ausente`);
+    }
+    for (const [k, v] of Object.entries(strict)) {
+      if (v == null) continue;
+      const actual = attestation[k];
+      const match = typeof v === 'number' ? Number(actual) === v : String(actual ?? '') === String(v);
+      if (!match) errors.push(`ATTESTATION_STRICT: ${k} ${actual ?? '(ausente)'} ≠ ${v}`);
+    }
+    if (attestation.repoAccess && attestation.repoAccess !== 'read') errors.push(`ATTESTATION_STRICT: repoAccess ${attestation.repoAccess} ≠ read (acesso exato mínimo)`);
+    if (attestation.recoveryControl !== true) errors.push('ATTESTATION_STRICT: recoveryControl deve ser true (controle da recuperação comprovado)');
+    if (String(attestation.providerAccountLogin || '').toLowerCase().includes('luciana')) errors.push('ATTESTATION_STRICT: identidade Luciana recusada (nunca automação)');
+  }
   return { ok: errors.length === 0, errors };
 }
 
@@ -137,17 +225,24 @@ export function loadArtifacts({ path = '', dir = '' } = {}) {
 
 // Gate live: encontra artefato que verifica; senão STOP com os motivos
 // do melhor candidato (ou ausência). Retorna resumo p/ recibo.
-export function requireAuthorization({ artifacts, publicKeyPem, receiptPath, ...scope }) {
+export function requireAuthorization({ artifacts, publicKeyPem, receiptPath, trustRoot = null, requireTrustRoot = false, ...scope }) {
+  if (requireTrustRoot && !trustRoot) {
+    throw new Error('AUTHORIZATION_STOP: TRUST_ROOT_MISSING — live exige raiz de confiança pinada (TRUST_ROOT_PATH+TRUST_ROOT_SHA256). Chave solta do executor não autoriza.');
+  }
   const receipts = receiptPath ? readReceipts(receiptPath) : [];
   let best = null;
   for (const artifact of artifacts || []) {
-    const v = verifyAuthorization(artifact, publicKeyPem, { ...scope, receipts });
+    const v = verifyAuthorization(artifact, publicKeyPem, { ...scope, receipts, trustRoot });
     if (v.ok) {
       return {
         decisionId: artifact.decisionId, action: artifact.action, serviceId: artifact.serviceId,
         approvers: artifact.approvers, nonce: artifact.nonce, expiresAt: artifact.expiresAt,
         workspaceId: artifact.workspaceId || null, identity: artifact.identity || null,
-        to: artifact.to || null, substitute: artifact.substitute || null,
+        to: artifact.to || null, from: artifact.from || null, substitute: artifact.substitute || null,
+        executor: artifact.executor || null, recovery: artifact.recovery || null,
+        cyberOpinion: artifact.cyberOpinion || null,
+        cyberCountersigned: Boolean(artifact.cyberCountersignature),
+        trustRootFingerprint: trustRoot?.fingerprint || null,
       };
     }
     if (!best || v.errors.length < best.errors.length) best = v;
@@ -156,11 +251,11 @@ export function requireAuthorization({ artifacts, publicKeyPem, receiptPath, ...
   throw new Error(`AUTHORIZATION_STOP: live recusado sem autorização Governança+Cyber válida — ${reasons}`);
 }
 
-export function findAttestation({ attestations, publicKeyPem, serviceId, toCredential, consumer = null, version = null, custodian = null }) {
+export function findAttestation({ attestations, publicKeyPem, serviceId, toCredential, consumer = null, version = null, custodian = null, strict = null }) {
   let best = null;
   for (const att of attestations || []) {
-    const v = verifyAttestation(att, publicKeyPem, { serviceId, toCredential, consumer, version, custodian });
-    if (v.ok) return { attestation: att, summary: { actor: att.actor, at: att.at, serviceId: att.serviceId, fromCredential: att.fromCredential || null, toCredential: att.toCredential, step: att.step || null, consumer: att.consumer || null, version: att.version || null, custodian: att.custodian || null } };
+    const v = verifyAttestation(att, publicKeyPem, { serviceId, toCredential, consumer, version, custodian, strict });
+    if (v.ok) return { attestation: att, summary: { actor: att.actor, at: att.at, serviceId: att.serviceId, fromCredential: att.fromCredential || null, toCredential: att.toCredential, step: att.step || null, consumer: att.consumer || null, version: att.version || null, custodian: att.custodian || null, decisionId: att.decisionId || null, workspaceId: att.workspaceId || null, repoId: att.repoId || null, repoFullName: att.repoFullName || null, branch: att.branch || null, credentialId: att.credentialId || null, installationId: att.installationId || null, providerAccountId: att.providerAccountId || null, providerAccountLogin: att.providerAccountLogin || null, providerAccountType: att.providerAccountType || null, repositorySelection: att.repositorySelection || null, repoAccess: att.repoAccess || null, previousCredentialId: att.previousCredentialId || null, repoIncluded: att.repoIncluded ?? null, recoveryControl: att.recoveryControl ?? null, expiresAt: att.expiresAt || null } };
     if (!best || v.errors.length < best.errors.length) best = v;
   }
   return { attestation: null, errors: best ? best.errors : ['ATTESTATION_MISSING'] };

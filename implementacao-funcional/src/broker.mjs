@@ -1,6 +1,6 @@
 import { assertAutomationIdentity, proveIdentity } from './identity.mjs';
-import { appendReceipt } from './receipt.mjs';
-import { findAttestation, loadArtifacts, loadPublicKey, requireAuthorization } from './authorization.mjs';
+import { appendReceipt, reserveIntent } from './receipt.mjs';
+import { findAttestation, loadArtifacts, loadPublicKey, loadTrustRoot, evidenceOpts, requireAuthorization } from './authorization.mjs';
 import { RenderClient } from './render.mjs';
 import { GitHubClient, parseGitHubRepoUrl } from './github.mjs';
 
@@ -56,16 +56,14 @@ export async function brokerRealStatus({ cfg, http }) {
   try {
     const svc = await render.getService(BROKER_REAL.serviceId);
     const deploys = await render.listDeploys(BROKER_REAL.serviceId, 3).catch((e) => [{ error: e.message }]);
-    let envNames = null; let renderApiKeyPresent = null;
-    try {
-      envNames = await render.listEnvVarNames(BROKER_REAL.serviceId);
-      renderApiKeyPresent = envNames.includes('RENDER_API_KEY');
-    } catch (e) { envNames = { error: e.message }; }
+    // Convergência #4: endpoint env-vars pode retornar VALORES; não
+    // chamar nessa fronteira sem canal metadata-only comprovado.
     out.render = {
       id: svc.id, name: svc.name, type: svc.type, repo: svc.repo, branch: svc.branch,
       suspended: svc.suspended, url: svc.url, deploys,
-      envVarNames: Array.isArray(envNames) ? envNames : undefined,
-      renderApiKeyPresent, renderApiKeyValue: 'nunca lido/exibido',
+      envVarNames: undefined, renderApiKeyPresent: null,
+      renderApiKeyValue: 'nunca lido/exibido',
+      envVarsEndpoint: 'não chamado: pode retornar valores; presença só por recibo sanitizado do custodiante',
     };
   } catch (err) {
     out.render = { error: err.message, note: 'leitura Render indisponível (chave/escopo); nada inventado' };
@@ -88,13 +86,19 @@ export async function brokerRealStatus({ cfg, http }) {
 // Render (owners + serviço broker) e/ou nova instalação lê o repo.
 // Health do novo endpoint (contrato mock) é o último recurso, rotulado.
 export async function verifySubstitute({ cfg, http, newHealthUrl = '', expected = null }) {
+  // Estrito (#4): workspace EXATO, consumidor, versão e custodiante do
+  // substituto autorizado; owners.length>0 ou repo.full_name solto não
+  // provam nada. Health MOCK nunca autoriza live.
   const checks = [];
+  if (!expected?.consumer || !expected?.version || !expected?.custodian || !expected?.workspaceId) {
+    return { ok: false, method: 'unbound', checks, note: 'substituto sem vínculo esperado completo {workspaceId,consumer,version,custodian} não verifica' };
+  }
   if (cfg.substituteRenderApiKey) {
     try {
       const render = new RenderClient(cfg, http);
       const owners = await render.listOwners(cfg.substituteRenderApiKey);
-      const names = await render.listEnvVarNames(BROKER_REAL.serviceId, cfg.substituteRenderApiKey).catch(() => null);
-      checks.push({ kind: 'render-workspace-read', ok: owners.length > 0, owners: owners.map((o) => o.id), brokerEnvReadable: Array.isArray(names) });
+      const exactWorkspace = owners.some((o) => o.id === expected.workspaceId);
+      checks.push({ kind: 'render-workspace-read', ok: exactWorkspace, owners: owners.map((o) => o.id), expectedWorkspaceId: expected.workspaceId, consumer: expected.consumer, version: expected.version, custodian: expected.custodian });
     } catch (err) { checks.push({ kind: 'render-workspace-read', ok: false, error: err.message }); }
   }
   if (cfg.substituteGithubToken && cfg.substituteGithubRepo) {
@@ -102,16 +106,17 @@ export async function verifySubstitute({ cfg, http, newHealthUrl = '', expected 
       const parsed = parseGitHubRepoUrl(cfg.substituteGithubRepo) || (() => { const [owner, repo] = cfg.substituteGithubRepo.split('/'); return { owner, repo }; })();
       const gh = new GitHubClient(cfg, http);
       const data = await gh.getRepo(parsed.owner, parsed.repo, cfg.substituteGithubToken);
-      checks.push({ kind: 'github-repo-read', ok: Boolean(data.full_name), repo: data.full_name });
+      const expectedRepo = expected.repoFullName || `${parsed.owner}/${parsed.repo}`;
+      const ok = data.full_name === expectedRepo && (!expected.repoId || Number(data.id) === Number(expected.repoId));
+      checks.push({ kind: 'github-repo-read', ok, repo: data.full_name, repoId: data.id ?? null, expectedRepo, expectedRepoId: expected.repoId || null });
     } catch (err) { checks.push({ kind: 'github-repo-read', ok: false, error: err.message }); }
   }
   if (checks.length) return { ok: checks.every((c) => c.ok), method: 'functional', checks };
   if (newHealthUrl) {
-    if (!expected) return { ok: false, method: 'mock-health-unbound', checks: [], note: 'health do novo endpoint sem vínculo esperado (consumer/version/custodian da autorização) não verifica substituto' };
     const health = await brokerHealth(cfg, http, newHealthUrl, expected);
-    return { ok: health.ok, method: 'mock-health-identity-bound', checks: [{ kind: 'mock-health', ok: health.ok, url: newHealthUrl, status: health.status, identity: health.identity, consumer: expected.consumer }], health };
+    return { ok: false, method: 'mock-health-not-authorizing', checks: [{ kind: 'mock-health', ok: false, healthOk: health.ok, url: newHealthUrl, identity: health.identity }], health, note: 'health MOCK, mesmo com identidade, não autoriza live; exige teste funcional do consumidor ou unidade de substituição independente' };
   }
-  return { ok: false, method: 'none', checks: [], note: 'sem substituto funcional configurado (BROKER_SUBSTITUTE_RENDER_API_KEY/GITHUB) nem health do novo endpoint; health ANTIGO não conta' };
+  return { ok: false, method: 'none', checks: [], note: 'sem substituto funcional configurado; health antigo/mock não conta' };
 }
 
 export async function runBroker({
@@ -160,7 +165,8 @@ export async function runBroker({
   out.steps.push({ step: 'prove-identity', ok: true, appSlug: identityProof.appSlug, installationId: identityProof.installationId });
   const brokerSvc = await new RenderClient(cfg, http).getService(BROKER_REAL.serviceId).catch(() => null);
   if (!brokerSvc?.ownerId) throw new Error('RENDER_OWNER_UNKNOWN: workspace do broker não lido; live recusado (fail-closed).');
-  const publicKeyPem = loadPublicKey(cfg);
+  const trustRoot = loadTrustRoot(cfg);
+  const publicKeyPem = trustRoot?.governancePublicKey || loadPublicKey(cfg);
   const artifacts = loadArtifacts({ path: authorizationPath || cfg.authorizationPath, dir: cfg.authorizationDir });
   const authorizations = {};
   // Substituto esperado vem da autorização; para verificar health com
@@ -169,26 +175,40 @@ export async function runBroker({
   const substituteExpected = (artifacts.find((a) => a.substitute)?.substitute) || null;
   if (rotate) {
     authorizations.rotate = requireAuthorization({
-      artifacts, publicKeyPem, receiptPath, action: 'broker-rotate', serviceId: BROKER_REAL.serviceId,
+      artifacts, publicKeyPem, receiptPath, trustRoot, requireTrustRoot: true, executor: cfg.executorId,
+      action: 'broker-rotate', serviceId: BROKER_REAL.serviceId,
       workspaceId: brokerSvc.ownerId, identity: identityProof, substitute: substituteExpected,
     });
   }
   if (revoke) {
     authorizations.revoke = requireAuthorization({
-      artifacts, publicKeyPem, receiptPath, action: 'broker-revoke', serviceId: BROKER_REAL.serviceId, revoke: true,
+      artifacts, publicKeyPem, receiptPath, trustRoot, requireTrustRoot: true, executor: cfg.executorId,
+      action: 'broker-revoke', serviceId: BROKER_REAL.serviceId, revoke: true,
       workspaceId: brokerSvc.ownerId, identity: identityProof, substitute: substituteExpected,
     });
   }
   out.authorizations = authorizations;
   const expectedSubstitute = authorizations.rotate?.substitute || authorizations.revoke?.substitute || null;
-  if (!expectedSubstitute) throw new Error('BROKER_STOP: autorização sem substitute {consumer,version,custodian}; live recusado.');
+  if (!expectedSubstitute?.workspaceId || expectedSubstitute.workspaceId !== brokerSvc.ownerId) throw new Error('BROKER_STOP: autorização sem substitute.workspaceId exato do workspace do broker; live recusado.');
 
   let substitute = null;
 
   if (rotate) {
+    reserveIntent(receiptPath, {
+      command: 'broker', action: 'rotate', result: 'intent', serviceId: BROKER_REAL.serviceId,
+      authorization: authorizations.rotate, identityProof, substitute: expectedSubstitute,
+    }, env, { ...evidenceOpts(cfg), reserveNonce: authorizations.rotate.nonce });
+    out.steps.push({ step: 'intent-reserved', ok: true, action: 'rotate' });
     let newHealthUrl = cfg.brokerNewHealthUrl || '';
     if (cfg.brokerRotateUrl && !assisted) {
-      const { data } = await http.post(cfg.brokerRotateUrl, { token: cfg.brokerToken || undefined, body: { action: 'rotate' } });
+      let data;
+      try {
+        ({ data } = await http.post(cfg.brokerRotateUrl, { token: cfg.brokerToken || undefined, body: { action: 'rotate' } }));
+      } catch (err) {
+        if (err.status && err.status >= 400 && err.status < 500) throw err;
+        appendReceipt(receiptPath, { command: 'broker', action: 'rotate', result: 'uncertain', authorizations, identityProof, error: err.message }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true });
+        throw new Error(`UNCERTAIN: POST rotate com erro (${err.message}); efeito indeterminado — STOP sem nova mutação, reconciliar com custodiante`);
+      }
       out.steps.push({ step: 'rotate', ok: true, contract: 'MOCK' });
       out.rotation = { rotated: data?.rotated ?? true };
       newHealthUrl = data?.newHealthUrl || newHealthUrl; // NUNCA fallback p/ health antigo
@@ -207,7 +227,7 @@ export async function runBroker({
     out.steps.push({ step: 'verify-substitute', ok: substitute.ok, method: substitute.method });
     if (!substitute.ok) {
       out.note = 'STOP: substituto NÃO verificado. Revogação proibida; credencial antiga permanece.';
-      appendReceipt(receiptPath, { command: 'broker', action: 'rotate', result: 'substitute-unverified', authorizations, identityProof, substitute, steps: out.steps }, env);
+      appendReceipt(receiptPath, { command: 'broker', action: 'rotate', result: 'substitute-unverified', authorizations, identityProof, substitute, steps: out.steps }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true });
       const failure = new Error('STOP: substituto NÃO verificado (teste funcional/health do novo falhou). Revogação proibida; credencial antiga permanece.');
       failure.result = out;
       throw failure; // exit ≠ 0: nada de sucesso enganoso
@@ -235,8 +255,19 @@ export async function runBroker({
     if (!substitute.ok) {
       throw new Error('EARLY_REVOCATION: revogação recusada sem substituto verificado por teste funcional (nova chave lê workspace / nova instalação lê repo) ou health do NOVO endpoint. Health antigo não conta.');
     }
+    reserveIntent(receiptPath, {
+      command: 'broker', action: 'revoke', result: 'intent', serviceId: BROKER_REAL.serviceId,
+      authorization: authorizations.revoke, identityProof, substitute: expectedSubstitute, provenance: out.provenance,
+    }, env, { ...evidenceOpts(cfg), reserveNonce: authorizations.revoke.nonce });
+    out.steps.push({ step: 'intent-reserved', ok: true, action: 'revoke' });
     if (cfg.brokerRevokeUrl && !assisted) {
-      await http.post(cfg.brokerRevokeUrl, { token: cfg.brokerToken || undefined, body: { action: 'revoke' } });
+      try {
+        await http.post(cfg.brokerRevokeUrl, { token: cfg.brokerToken || undefined, body: { action: 'revoke' } });
+      } catch (err) {
+        if (err.status && err.status >= 400 && err.status < 500) throw err;
+        appendReceipt(receiptPath, { command: 'broker', action: 'revoke', result: 'uncertain', authorizations, identityProof, error: err.message }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true });
+        throw new Error(`UNCERTAIN: POST revoke com erro (${err.message}); efeito indeterminado — STOP sem nova mutação, reconciliar com custodiante`);
+      }
       out.steps.push({ step: 'revoke', ok: true, contract: 'MOCK' });
     } else {
       const found = findAttestation({
@@ -255,7 +286,6 @@ export async function runBroker({
     action: [rotate && 'rotate', revoke && 'revoke'].filter(Boolean).join('+'),
     result: 'ok', substituteVerified: out.substituteVerified, substitute,
     authorizations, identityProof, steps: out.steps,
-    authorization: authorizations.revoke || authorizations.rotate || null,
-  }, env);
+  }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true });
   return out;
 }

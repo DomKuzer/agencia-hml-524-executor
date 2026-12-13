@@ -164,13 +164,16 @@ test('broker: rotação verifica substituto antes; revogação separada depois',
   const mock = await startMock();
   try {
     const receipt = tmpReceipt();
-    const rotate = await runCli(['broker', '--rotate', '--live', '--confirm', 'broker', '--receipt', receipt], mock.env);
+    // Convergência Cyber #4: health MOCK não autoriza live; substituto
+    // funcional (nova chave lê workspace exato) é o caminho do teste.
+    const envSub = { ...mock.env, BROKER_SUBSTITUTE_RENDER_API_KEY: 'nova-chave-substituta' };
+    const rotate = await runCli(['broker', '--rotate', '--live', '--confirm', 'broker', '--receipt', receipt], envSub);
     assert.equal(rotate.status, 0, rotate.stderr);
     assert.equal(JSON.parse(rotate.stdout).substituteVerified, true);
     assert.equal(mock.state.brokerRevoked, false, 'rotação não revoga sozinha');
 
     // Revogação com health do novo endpoint OK
-    const env = { ...mock.env, BROKER_NEW_HEALTH_URL: `${mock.base}/broker/new-health` };
+    const env = { ...envSub, BROKER_NEW_HEALTH_URL: `${mock.base}/broker/new-health` };
     const revoke = await runCli(['broker', '--revoke', '--live', '--confirm', 'broker', '--receipt', receipt], env);
     assert.equal(revoke.status, 0, revoke.stderr);
     assert.equal(mock.state.brokerRevoked, true);

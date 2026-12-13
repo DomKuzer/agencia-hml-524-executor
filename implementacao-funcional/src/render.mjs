@@ -109,18 +109,9 @@ export class RenderClient {
     });
   }
 
-  // Somente NOMES das env vars (presença), valores descartados na origem.
-  async listEnvVarNames(id, apiKeyOverride) {
-    const key = apiKeyOverride || this.cfg.renderApiKey;
-    if (!key) throw new Error('RENDER_API_KEY ausente (env).');
-    const { data } = await this.http.get(
-      `${this.cfg.renderApiBase}/services/${encodeURIComponent(id)}/env-vars?limit=100`,
-      { token: key },
-    );
-    const items = Array.isArray(data) ? data : (data.envVars || []);
-    return items.map((item) => (item.envVar ? item.envVar.key : item.key)).filter(Boolean);
-  }
-
+  // env-vars: endpoint NÃO exposto nesta ferramenta (convergência #4):
+  // pode retornar valores; presença de chave só por recibo sanitizado
+  // do custodiante, nunca por leitura que projeta nomes depois.
   async listOwners(apiKeyOverride) {
     const key = apiKeyOverride || this.cfg.renderApiKey;
     if (!key) throw new Error('RENDER_API_KEY ausente (env).');

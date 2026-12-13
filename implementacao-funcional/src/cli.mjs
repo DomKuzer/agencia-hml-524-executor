@@ -10,9 +10,9 @@ import { runRebind, reconcileRebind } from './rebind.mjs';
 import { runBroker } from './broker.mjs';
 import { readReceipts, verifyReceipts, readAnchor } from './receipt.mjs';
 import { redact } from './redact.mjs';
-import { runCredentials, qualify16 } from './git-credentials.mjs';
+import { runCredentials, qualify16, runQualifyPilot } from './git-credentials.mjs';
 import { loadAlvos16 } from './alvos.mjs';
-import { signAuthorization, verifyAuthorization, loadPublicKey, pemFromEnvValue } from './authorization.mjs';
+import { signAuthorization, countersignAuthorization, verifyAuthorization, loadPublicKey, loadTrustRoot, pemFromEnvValue } from './authorization.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const HELP = `agencia-k-transition — transição Git Render (dry-run por padrão)
@@ -43,6 +43,9 @@ Comandos:
       BROKER_*_URL é contrato MOCK/do custodiante. --revoke --live: só com
       substituto verificado por teste funcional + autorização assinada.
 
+  credentials qualify-pilot [--authorization arq] [--attestation arq] [--snapshot arq]
+      Qualificação real somente-leitura do piloto kaizen-krepair-r2-hml-preview
+      (critérios verificáveis; independência dos 16 e do broker provada).
   credentials plan|verify --service <id|nome> --repo <url> [--branch b]
               [--to-credential login] [--attestation arq]
               [--live --confirm <nome> --authorization arq]
@@ -172,7 +175,17 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (command === 'credentials') {
       const mode = args._[1] || 'plan';
       if (mode === 'qualify') { console.log(JSON.stringify(qualify16(loadAlvos16()), null, 2)); return 0; }
-      if (!['plan', 'verify'].includes(mode)) { console.error('Uso: credentials plan|verify|qualify'); return 2; }
+      if (mode === 'qualify-pilot') {
+        const result = await runQualifyPilot({
+          cfg, http, receiptPath,
+          authorizationPath: typeof args.authorization === 'string' ? args.authorization : '',
+          attestationPath: typeof args.attestation === 'string' ? args.attestation : '',
+          snapshotPath: typeof args.snapshot === 'string' ? args.snapshot : '',
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return result.qualified ? 0 : 1;
+      }
+      if (!['plan', 'verify'].includes(mode)) { console.error('Uso: credentials plan|verify|qualify|qualify-pilot'); return 2; }
       const result = await runCredentials({
         cfg, http, env, mode,
         serviceRef: args.service, repo: args.repo, branch: args.branch || 'main',
@@ -207,6 +220,18 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         console.log(JSON.stringify(artifact, null, 2));
         return 0;
       }
+      if (sub === 'countersign') {
+        if (!args.artifact) { console.error('Uso: authorize countersign --artifact arq.json [--out arq.json]'); return 2; }
+        const artifact = JSON.parse(readFileSync(args.artifact, 'utf8'));
+        const priv = env.CYBER_PRIVATE_KEY_PATH
+          ? readFileSync(env.CYBER_PRIVATE_KEY_PATH, 'utf8')
+          : pemFromEnvValue(env.CYBER_PRIVATE_KEY || '');
+        if (!priv) { console.error('ERRO: CYBER_PRIVATE_KEY_PATH/CYBER_PRIVATE_KEY ausente (chave só da Cyber, nunca gravada).'); return 1; }
+        const signed = countersignAuthorization(artifact, priv, { checkpointId: args.checkpoint ? Number(args.checkpoint) : null });
+        if (args.out) writeFileSync(args.out, `${JSON.stringify(signed, null, 2)}\n`, { mode: 0o600 });
+        console.log(JSON.stringify(signed, null, 2));
+        return 0;
+      }
       if (sub === 'verify') {
         if (!args.artifact) { console.error('Uso: authorize verify --artifact arq.json'); return 2; }
         const artifact = JSON.parse(readFileSync(args.artifact, 'utf8'));
@@ -219,7 +244,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
 
     if (command === 'receipt') {
-      const verification = verifyReceipts(receiptPath);
+      const verification = verifyReceipts(receiptPath, { externalAnchorDir: cfg.evidenceAnchorDir, requireExternalAnchor: Boolean(args['require-external-anchor']) });
       const entries = readReceipts(receiptPath);
       const tail = args.tail ? Number(args.tail) : entries.length;
       console.log(JSON.stringify({

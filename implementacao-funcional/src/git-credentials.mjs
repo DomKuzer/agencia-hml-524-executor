@@ -1,9 +1,9 @@
-import { findAttestation, loadArtifacts, loadPublicKey, requireAuthorization } from './authorization.mjs';
+import { findAttestation, loadArtifacts, loadPublicKey, loadTrustRoot, evidenceOpts, requireAuthorization, verifyAuthorization } from './authorization.mjs';
 import { assertAllowlisted, findAllowlisted, loadAlvos16 } from './alvos.mjs';
-import { proveIdentity, assertExpectedOwner } from './identity.mjs';
-import { RenderClient } from './render.mjs';
+import { proveIdentity, assertExpectedOwner, validateNativeIdentity } from './identity.mjs';
+import { RenderClient, normalizeRepo } from './render.mjs';
 import { parseGitHubRepoUrl } from './github.mjs';
-import { appendReceipt } from './receipt.mjs';
+import { appendReceipt, assertExternalAnchor, readExternalAnchor } from './receipt.mjs';
 
 // Git Deployment Credentials — verdade documentada (Render docs oficiais:
 // render.com/docs/git-provider, /docs/login-settings,
@@ -24,6 +24,22 @@ import { appendReceipt } from './receipt.mjs';
 
 export const CREDENTIALS_LIMIT = 'Sem endpoint API documentado para trocar Git Deployment Credentials (fontes: render.com/docs/git-provider, render.com/docs/login-settings, api-docs.render.com/reference/update-service). Troca é passo humano no Dashboard; PATCH repo/branch não troca credencial.';
 
+// Piloto U2 nominal (readback VKB 7671705692; Cyber 7671830465):
+// static_site — image-backed NÃO se aplica; troca é só de credencial,
+// sem PATCH repo/branch, sem deploy, sem tocar os outros 15 e sem
+// depender de rotação do broker.
+export const PILOT = {
+  serviceId: 'srv-dbudrehsrm7s73eimq2g',
+  serviceName: 'kaizen-krepair-r2-hml-preview',
+  workspaceId: 'tea-d8cu13jtqb8s739adr50',
+  type: 'static_site',
+  repoFullName: 'vkb-lab/kaizen-prisma',
+  repoUrl: 'https://github.com/vkb-lab/kaizen-prisma',
+  branch: 'mission/krepair-r2-media-scale-v1-hml-20261116',
+  autoDeployTrigger: 'off',
+  brokerServiceId: 'srv-dc40tfgu01pc73ei3sl0',
+};
+
 export function credentialState({ entry, service, toCredential }) {
   return {
     serviceId: service?.id || entry?.id || null,
@@ -41,29 +57,23 @@ export function credentialState({ entry, service, toCredential }) {
 // (JWT do próprio Render app em RENDER_GITHUB_APP_JWT — raro); sem isso,
 // estado honesto é o da baseline/evidência fornecida, nunca inventado.
 export async function checkRenderAppInstallation({ cfg, http, alvos, org, repoFullName }) {
+  // Convergência #1: NÃO pedir/usar JWT privado da Render GitHub App
+  // oficial; baseline e selected-repos não provam inclusão nem binding.
+  // Prova válida = atestado atual do painel vinculado ao serviço/repo.
   const known = (alvos?.baseline?.renderGitHubAppInstallations || []).find((i) => i.org === org);
-  if (cfg.renderGithubAppJwt) {
-    try {
-      const { data } = await http.get(`${cfg.githubApiBase}/orgs/${encodeURIComponent(org)}/installation`, { token: cfg.renderGithubAppJwt });
-      const selection = data.repository_selection || null;
-      return {
-        org, repo: repoFullName, source: 'github-api', installationId: data.id ?? null,
-        repositorySelection: selection,
-        includesRepo: selection === 'all' ? true : null,
-        status: selection === 'all' ? 'verified' : 'unverified-selection',
-        note: selection === 'all' ? 'Render app instalada com All repositories.' : 'Instalação existe; inclusão do repo precisa conferência em Repository access.',
-      };
-    } catch (err) {
-      return { org, repo: repoFullName, source: 'github-api', installationId: null, includesRepo: false, status: 'not-found', note: `GitHub API não confirmou instalação do Render app em ${org}: ${err.message}` };
-    }
-  }
+  const jwtRefused = Boolean(cfg.renderGithubAppJwt);
   if (known && known.installationId) {
-    return { org, repo: repoFullName, source: 'baseline-checkpoint-7663811924', installationId: known.installationId, repositorySelection: known.repositorySelection, includesRepo: known.repositorySelection === 'all', status: 'baseline-known', note: known.note };
+    return {
+      org, repo: repoFullName, source: 'baseline-checkpoint-7663811924', installationId: known.installationId,
+      repositorySelection: known.repositorySelection, includesRepo: known.repositorySelection === 'all' ? true : null,
+      verified: false, status: 'baseline-known-unverified', jwtRefused,
+      note: `${known.note} Baseline NÃO é qualificação viva: exige atestado atual do painel (identidade/credencial/instalação/repo ID).`,
+    };
   }
   return {
     org, repo: repoFullName, source: 'baseline-checkpoint-7663811924', installationId: null,
-    includesRepo: false, status: 'blocked-not-installed',
-    note: known?.note || `Sem evidência de Render GitHub App instalada em ${org}; instalar e incluir ${repoFullName} em Repository access antes da troca.`,
+    includesRepo: false, verified: false, status: 'blocked-not-installed', jwtRefused,
+    note: known?.note || `Sem evidência de Render GitHub App instalada em ${org}; qualificação exige identidade nativa elegível provada no painel, não instalação presumida.`,
   };
 }
 
@@ -143,9 +153,15 @@ export async function runCredentials({
     newIdentityRepoAccess = { ok: false, note: err.message };
   }
 
-  const publicKeyPem = loadPublicKey(cfg);
+  const trustRoot = loadTrustRoot(cfg);
+  const publicKeyPem = trustRoot?.governancePublicKey || loadPublicKey(cfg);
   const attestations = loadArtifacts({ path: attestationPath || cfg.attestationPath, dir: cfg.attestationDir });
-  const found = findAttestation({ attestations, publicKeyPem, serviceId: service.id, toCredential: targetCredential });
+  const strictBinding = {
+    workspaceId: service.ownerId, serviceId: service.id,
+    repoFullName: `${parsed.owner}/${parsed.repo}`, branch,
+  };
+  const found = findAttestation({ attestations, publicKeyPem, serviceId: service.id, toCredential: targetCredential, strict: strictBinding });
+  const nativeIdentity = found.summary ? validateNativeIdentity(found.summary) : { ok: false, errors: ['sem atestado estrito'] };
 
   const plan = buildCredentialsPlan({
     entry, service, targetRepo: `${parsed.owner}/${parsed.repo}`, targetBranch: branch,
@@ -162,16 +178,18 @@ export async function runCredentials({
       newIdentityRepoAccess: newIdentityRepoAccess.ok,
       deployExactCommit: 'pendente: só o rebind com --deploy prova (commit exato da branch alvo)',
     };
+  // Baseline/JWT/app própria não verificam: só campo API conferindo ou
+  // atestado estrito do painel + identidade nativa válida + acesso lido.
   const verified = Boolean(
-    (credentialProof.kind === 'api-field' && credentialProof.matchesTarget)
-    || (found.summary && newIdentityRepoAccess.ok && renderAppCheck.includesRepo),
+    (credentialProof.kind === 'api-field' && credentialProof.matchesTarget && found.summary && nativeIdentity.ok)
+    || (found.summary && nativeIdentity.ok && newIdentityRepoAccess.ok),
   );
 
   const out = {
     command: 'credentials', mode: live ? 'live' : mode, serviceId: service.id, serviceName: service.name,
     current: { repo: service.repo, branch: service.branch },
     target: { repo, branch, gitCredentials: targetCredential },
-    plan, identityProof, credentialProof, verified,
+    plan, identityProof, credentialProof, nativeIdentity, verified,
     note: verified
       ? 'Precondições + atestado conferem (prova de deploy do commit exato continua sendo do rebind).'
       : 'NÃO verificado: não declarar troca de credencial concluída. Ver steps bloqueados/pendentes.',
@@ -186,7 +204,8 @@ export async function runCredentials({
   if (!branchSha) throw new Error('STOP: SHA da branch alvo obrigatório para vínculo da autorização.');
   const authorization = requireAuthorization({
     artifacts: loadArtifacts({ path: authorizationPath || cfg.authorizationPath, dir: cfg.authorizationDir }),
-    publicKeyPem, receiptPath, action: 'credentials', serviceId: service.id,
+    publicKeyPem, receiptPath, trustRoot, requireTrustRoot: true, executor: cfg.executorId,
+    action: 'credentials', serviceId: service.id,
     workspaceId: service.ownerId, identity: identityProof, sha: branchSha,
     from: { repo: service.repo, branch: service.branch, gitCredentials: entry.gitCredentialsAtual },
     to: { repo, branch, gitCredentials: targetCredential, sha: branchSha },
@@ -198,7 +217,7 @@ export async function runCredentials({
     command: 'credentials', result: 'assisted-step-recorded', serviceId: service.id, serviceName: service.name,
     authorization, identityProof, credentialProof, attestation: found.summary,
     note: 'Troca de Git Credentials é passo humano no Dashboard (sem endpoint API); este recibo registra atestado+provas, nenhuma escrita Render feita.',
-  }, env);
+  }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true, reserveNonce: authorization.nonce });
   out.receiptHash = receipt.hash;
   out.authorization = authorization;
   return out;
@@ -220,6 +239,7 @@ export function qualify16(alvos) {
     const blockers = [];
     if (!inst?.installationId) blockers.push(`Render GitHub App ausente em ${targetOrg} (baseline)`);
     if (!x.originBranch) blockers.push('branch de origem ausente na fonte (não inventar)');
+    if (x.pilotU2) blockers.push('piloto static_site: image-backed não se aplica; qualificação é só do piloto (credentials qualify-pilot), sem migrar os 16 nem rotacionar broker');
     blockers.push('troca de Git Credentials é passo Dashboard assistido com atestado (sem API)');
     return {
       name: x.name, id: x.id, originRepo: x.originRepo, originBranch: x.originBranch,
@@ -251,4 +271,130 @@ export function qualify16(alvos) {
     },
     verdict: '0/16 qualificados para troca hoje: falta Render GitHub App em kaizen-OS + atestados + autorização nominal do piloto. Mecanismo suportado identificado; nenhuma instalação/execução feita.',
   };
+}
+
+// Qualificação REAL do piloto (convergência #1 + ordem do proprietário):
+// critérios verificáveis, um a um, sem condicionar o piloto à migração
+// dos 16 nem à rotação antecipada do broker — independência provada
+// programaticamente pelo escopo (um serviceId, ação sem deploy/revoke,
+// broker fora do escopo, outros 15 intocados).
+export function qualifyPilot({ service, binding = null, bindingErrors = [], authorization = null, authorizationErrors = [], externalAnchor = null, snapshot = null } = {}) {
+  const criteria = [];
+  const check = (id, ok, detail) => criteria.push({ id, ok: Boolean(ok), detail });
+  const svc = service || {};
+  check('pilot-identity', svc.id === PILOT.serviceId && svc.name === PILOT.serviceName, `serviço ${svc.name || '?'} (${svc.id || '?'})`);
+  check('workspace', svc.ownerId === PILOT.workspaceId, `workspace ${svc.ownerId || '(ausente)'} × ${PILOT.workspaceId}`);
+  check('static-site', svc.type === PILOT.type, `tipo ${svc.type || '(ausente)'}; image-backed não se aplica a static_site`);
+  check('source-preserved', normalizeRepo(svc.repo) === normalizeRepo(PILOT.repoUrl) && svc.branch === PILOT.branch,
+    `fonte ${svc.repo || '?'}@${svc.branch || '?'} (sem PATCH repo/branch no piloto)`);
+  check('autodeploy-off', svc.autoDeployTrigger === 'off', `autoDeployTrigger=${svc.autoDeployTrigger || '(ausente)'}`);
+  check('not-suspended', !svc.suspended || svc.suspended === 'not_suspended', `suspended=${svc.suspended || 'not_suspended'}`);
+  const native = binding ? validateNativeIdentity(binding) : { ok: false, errors: ['atestado de binding ausente'] };
+  check('native-identity', native.ok && bindingErrors.length === 0,
+    native.ok ? `conta ${binding.providerAccountLogin} (${binding.providerAccountType} #${binding.providerAccountId}), credencial ${binding.credentialId}, instalação ${binding.installationId}, repo #${binding.repoId}, acesso read`
+      : [...native.errors, ...bindingErrors].join('; '));
+  check('binding-scope', Boolean(binding
+    && binding.serviceId === PILOT.serviceId && binding.workspaceId === PILOT.workspaceId
+    && binding.repoFullName === PILOT.repoFullName && binding.branch === PILOT.branch),
+  'atestado vinculado a serviço/workspace/repo/branch exatos do piloto');
+  check('previous-binding-preserved', Boolean(binding?.previousCredentialId && binding.previousCredentialId !== binding.credentialId),
+    'credencial anterior identificada e distinta (recuperação disponível)');
+  check('snapshot-before-dashboard', Boolean(snapshot?.deployId && snapshot?.commitId
+    && snapshot?.repo && snapshot?.branch && snapshot?.autoDeployTrigger && snapshot?.previousCredentialId),
+  snapshot ? `deploy ${snapshot.deployId} commit ${snapshot.commitId}` : 'snapshot sanitizado (deploy ID/SHA/fonte/autoDeploy/credencial anterior) ausente — impede o passo Dashboard');
+  check('authorization-nominal', Boolean(authorization && authorizationErrors.length === 0
+    && authorization.serviceId === PILOT.serviceId && authorization.action === 'credentials'
+    && authorization.deploy !== true && authorization.revoke !== true),
+  authorization ? `decisão ${authorization.decisionId}, ação credentials sem deploy/revoke, executor ${authorization.executor || '(ausente)'}`
+    : `autorização nominal ausente/inválida: ${authorizationErrors.join('; ') || 'não fornecida'}`);
+  check('evidence-journal', Boolean(externalAnchor && externalAnchor.genesisDecisionId),
+    externalAnchor ? `âncora externa count=${externalAnchor.count} genesis=${externalAnchor.genesisDecisionId}` : 'journal externo do custodiante não inicializado/verificado');
+  const independence = {
+    scopeServiceIds: [PILOT.serviceId],
+    other15Touched: false,
+    brokerServiceId: PILOT.brokerServiceId,
+    brokerRotationRequired: false,
+    brokerInScope: Boolean(authorization && authorization.serviceId === PILOT.brokerServiceId),
+    deployRequired: false,
+    patchRepoBranchRequired: false,
+    proof: 'Escopo é um único serviceId (piloto) com ação credentials sem deploy/revoke; broker é outro serviceId fora do escopo e sua rotação não é precondição; os outros 15 não entram em nenhuma escrita.',
+  };
+  check('independence-16-broker', !independence.brokerInScope && independence.scopeServiceIds.length === 1,
+    independence.proof);
+  const qualified = criteria.every((c) => c.ok);
+  return {
+    command: 'credentials-qualify-pilot', mode: 'read-only', pilot: PILOT,
+    qualified, criteria, independence,
+    executionCriteria: [
+      'precondições: todos os critérios acima ok (identidade nativa provada no painel, snapshot, journal externo)',
+      'autorização nominal Governança vinculada ao parecer Cyber imutável/contra-assinatura, executor nominal, janela válida, nonce único reservado antes do passo Dashboard',
+      'passo humano autorizado no Dashboard troca SOMENTE Git Credentials do piloto; nenhum PATCH repo/branch, nenhum deploy, nenhum custo — se o painel exigir, STOP',
+      'readback independente: mesmo repo/branch/deploy ID/SHA/autoDeploy, binding novo (conta/credencial/instalação/repo ID) e vínculo anterior ainda disponível',
+      'rollback: retorno assistido à credencial anterior com atestado; integral só PASS com todos os campos restaurados e evidência no journal externo',
+      'fechamento sem afirmar saúde funcional nem independência global dos 16; B1 segue aberto até aceites e critérios próprios',
+    ],
+    humanActionsRemaining: qualified ? [
+      'Governança emite autorização nominal do piloto (se ainda não emitida) após revisão VKB/Cyber deste delta',
+      'autoridade humana autorizada executa o passo Dashboard e o readback; Luciana só administrativa se necessária, nunca automação',
+    ] : [
+      'K-gent/VKB: readback sanitizado do painel com identidade nativa elegível (conta/credencial/instalação/repo ID, seleção, acesso read, recuperação) ou decisão estrutural da Governança se Read independente for impossível',
+      'custodiantes: raiz de confiança pinada + journal externo com genesis autorizado',
+      'snapshot sanitizado do piloto (deploy ID/SHA atual) antes de qualquer passo Dashboard',
+      'Governança: autorização nominal somente após aceites VKB/Cyber e qualificação real',
+    ],
+    verdict: qualified
+      ? 'Piloto qualificado para autorização nominal (execução ainda depende dela; B1 não encerrado).'
+      : 'Piloto NÃO qualificado ainda: critérios acima indicam exatamente o que falta; nenhuma migração dos 16 nem rotação do broker é exigida para qualificar.',
+  };
+}
+
+// credentials qualify-pilot: somente leitura (Render GET + artefatos
+// locais). Não escreve, não minta, não chama health/env-vars.
+export async function runQualifyPilot({ cfg, http, receiptPath, authorizationPath = '', attestationPath = '', snapshotPath = '' }) {
+  const render = new RenderClient(cfg, http);
+  const service = await render.resolveService(PILOT.serviceId);
+  const deploys = await render.listDeploys(PILOT.serviceId, 5).catch(() => []);
+  const live = deploys.find((d) => d.status === 'live') || null;
+  const trustRoot = loadTrustRoot(cfg);
+  const publicKeyPem = trustRoot?.governancePublicKey || loadPublicKey(cfg);
+  const attestations = loadArtifacts({ path: attestationPath || cfg.attestationPath, dir: cfg.attestationDir });
+  const found = findAttestation({
+    attestations, publicKeyPem, toCredential: undefined,
+    strict: { workspaceId: PILOT.workspaceId, serviceId: PILOT.serviceId, repoFullName: PILOT.repoFullName, branch: PILOT.branch },
+  });
+  const binding = found.summary;
+  let snapshot = null;
+  if (snapshotPath) {
+    const { readFileSync } = await import('node:fs');
+    snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'));
+  } else if (live && binding?.previousCredentialId) {
+    snapshot = {
+      deployId: live.id, commitId: live.commitId, repo: service.repo, branch: service.branch,
+      autoDeployTrigger: service.autoDeployTrigger, previousCredentialId: binding.previousCredentialId,
+    };
+  }
+  let authorization = null; let authorizationErrors = [];
+  const artifacts = loadArtifacts({ path: authorizationPath || cfg.authorizationPath, dir: cfg.authorizationDir });
+  for (const artifact of artifacts) {
+    const v = verifyAuthorization(artifact, publicKeyPem, {
+      action: 'credentials', serviceId: PILOT.serviceId, workspaceId: PILOT.workspaceId,
+      trustRoot, executor: cfg.executorId,
+    });
+    if (v.ok) { authorization = { ...artifact, deploy: artifact.deploy === true, revoke: artifact.revoke === true }; authorizationErrors = []; break; }
+    if (!authorizationErrors.length || v.errors.length < authorizationErrors.length) authorizationErrors = v.errors;
+  }
+  if (!artifacts.length) authorizationErrors = ['nenhum artefato de autorização fornecido'];
+  const externalAnchor = cfg.evidenceAnchorDir && receiptPath
+    ? readExternalAnchor(receiptPath, cfg.evidenceAnchorDir) : null;
+  const out = qualifyPilot({
+    service, binding, bindingErrors: found.summary ? [] : found.errors,
+    authorization, authorizationErrors, externalAnchor, snapshot,
+  });
+  out.readback = {
+    serviceId: service.id, name: service.name, type: service.type, ownerId: service.ownerId,
+    repo: service.repo, branch: service.branch, autoDeployTrigger: service.autoDeployTrigger,
+    suspended: service.suspended, gitCredentialExposedByApi: service.gitCredential,
+    liveDeploy: live,
+  };
+  return out;
 }

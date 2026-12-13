@@ -60,7 +60,7 @@ export async function proveIdentity({ cfg, http, github = null, repositoryIds = 
     github: gh,
     proof: {
       appId: app.id ?? null, appSlug: app.slug ?? null, appOwner: app.owner?.login ?? null,
-      installationId: Number(installationId), accountLogin: account.login ?? null,
+      installationId: Number(installationId), accountId: account.id ?? null, accountLogin: account.login ?? null,
       accountType: account.type ?? null, permissions,
       repositorySelection: installation.repository_selection ?? null,
       tokenSource: gh.tokenSource, scopedRepositoryIds: scopedIds,
@@ -84,4 +84,32 @@ export function assertExpectedOwner(cfg, service, expectedOwnerId = '', { requir
     throw new Error(`RENDER_OWNER_MISMATCH: serviço ${service.id} pertence a ${service.ownerId}, esperado ${expected}. STOP.`);
   }
   return expected || null;
+}
+
+// Identidade NATIVA Render/GitHub do piloto (convergência #1): o repo
+// do piloto é privado de owner User (vkb-lab) — exigir Organization na
+// app própria não resolve nem prova binding Render. A qualificação é
+// por identidade REAL atestada no painel: conta do provedor (id/login/
+// tipo, User elegível se independente e nominal), credential ID,
+// installation ID da app oficial, repo ID, acesso exato read, seleção
+// incluindo o repo e controle da recuperação. Nome de org sozinho,
+// baseline ou mint de app própria NÃO qualificam.
+export function validateNativeIdentity(binding = {}, { allowLogin = null } = {}) {
+  const errors = [];
+  const login = String(binding.providerAccountLogin || '').toLowerCase();
+  if (!binding.providerAccountId) errors.push('providerAccountId ausente');
+  if (!login) errors.push('providerAccountLogin ausente');
+  if (login.includes('luciana')) errors.push('identidade Luciana recusada (nunca automação)');
+  if (login === 'vkb-lab' && allowLogin !== 'vkb-lab') errors.push('identidade alvo é a atual (vkb-lab): não é identidade independente');
+  if (!['User', 'Organization'].includes(binding.providerAccountType)) errors.push(`providerAccountType ${binding.providerAccountType || '(ausente)'} inválido`);
+  if (!binding.credentialId) errors.push('credentialId (Git Deployment Credential real) ausente');
+  if (!binding.installationId) errors.push('installationId da Render GitHub App ausente');
+  if (!binding.repoId) errors.push('repoId ausente');
+  if (binding.repoAccess !== 'read') errors.push(`repoAccess ${binding.repoAccess || '(ausente)'} ≠ read`);
+  if (!['selected', 'all'].includes(binding.repositorySelection)) errors.push('repositorySelection deve ser selected|all com inclusão do repo provada');
+  if (binding.repositorySelection === 'selected' && binding.repoIncluded !== true) errors.push('selected sem repoIncluded=true provado no painel');
+  if (binding.recoveryControl !== true) errors.push('recoveryControl não comprovado');
+  if (!binding.previousCredentialId) errors.push('previousCredentialId ausente (vínculo anterior deve permanecer disponível)');
+  if (binding.previousCredentialId && binding.previousCredentialId === binding.credentialId) errors.push('credentialId igual ao anterior: nenhuma troca');
+  return { ok: errors.length === 0, errors };
 }

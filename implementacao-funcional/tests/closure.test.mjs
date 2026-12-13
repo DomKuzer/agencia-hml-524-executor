@@ -297,7 +297,7 @@ test('E readback com atraso eventual passa no retry curto', async () => {
 });
 
 // F. Broker real × mock
-test('F broker --real: somente leitura, presença de env por nome, sem valor', async () => {
+test('F broker --real: somente leitura, env-vars NÃO chamado, sem valor', async () => {
   const mock = await startMock();
   try {
     const r = await runCli(['broker', '--real'], mock.env);
@@ -305,7 +305,9 @@ test('F broker --real: somente leitura, presença de env por nome, sem valor', a
     const out = JSON.parse(r.stdout);
     assert.equal(out.realStatus.serviceId, BROKER_ID);
     assert.equal(out.realStatus.endpointPublished, false);
-    assert.equal(out.realStatus.render.renderApiKeyPresent, true);
+    // Convergência Cyber #4: env-vars pode retornar valores; não chamar.
+    assert.equal(out.realStatus.render.renderApiKeyPresent, null);
+    assert.equal(mock.state.requests.some((q) => q.path.endsWith('/env-vars')), false);
     assert.ok(!r.stdout.includes('broker-env-value-must-not-leak'), 'valor de env nunca vaza');
     assert.equal(mock.writes().length, 0);
   } finally { await mock.close(); }
@@ -329,7 +331,7 @@ test('F substituto funcional: nova chave lê workspace Render antes de revogar',
   try {
     const env = { ...mock.env, BROKER_SUBSTITUTE_RENDER_API_KEY: 'nova-chave-substituta' };
     const cfg = envConfig(env);
-    const sub = await verifySubstitute({ cfg, http: new HttpClient({ env }) });
+    const sub = await verifySubstitute({ cfg, http: new HttpClient({ env }), expected: { workspaceId: 'tea-mock', consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' } });
     assert.equal(sub.ok, true);
     assert.equal(sub.method, 'functional');
     const receipt = tmpReceipt();

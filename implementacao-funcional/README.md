@@ -189,3 +189,54 @@ esta implementação (regressões em `tests/vkb-7665095613.test.mjs`):
 B1 continua **não encerrado** sem aceite VKB/Cyber/Governança:
 0/16 rebind, Render GitHub App ausente em kaizen-OS na baseline,
 piloto U2 sem autorização nominal. Nenhum live executado.
+
+## Convergência VKB 7671705692 + Cyber 7671830465 (13/12/2026)
+
+Correção consolidada sobre `b802fbb4`, mesmos cinco resíduos, sem
+ferramenta paralela (regressões em `tests/convergence.test.mjs`;
+suíte total 58/58 = 48 anteriores preservadas + 10 novas):
+
+1. **Git/binding real do piloto** — `credentials qualify-pilot`
+   (somente leitura) qualifica só `kaizen-krepair-r2-hml-preview`
+   (`srv-dbudrehsrm7s73eimq2g`, static_site, workspace
+   `tea-d8cu13jtqb8s739adr50`, repo privado `vkb-lab/kaizen-prisma`,
+   branch `mission/krepair-r2-media-scale-v1-hml-20261116`, autoDeploy
+   off) por critérios verificáveis: identidade nativa real atestada no
+   painel (conta id/login/tipo — User independente elegível,
+   credential ID, installation ID, repo ID, seleção incluindo o repo,
+   acesso exato read, recuperação, vínculo anterior preservado),
+   snapshot, autorização nominal e journal externo. Baseline, nome de
+   org, mint de app própria e JWT da app oficial Render **não** provam
+   binding (JWT recusado). Image-backed não se aplica ao static_site.
+   **Independência provada**: escopo de um serviceId, ação sem
+   PATCH/deploy/revoke; migrar os 16 e rotacionar o broker não são
+   precondições do piloto.
+2. **Autorização** — raiz de confiança pinada fora do executor
+   (`TRUST_ROOT_PATH` + `TRUST_ROOT_SHA256` publicado em checkpoint
+   imutável da PR #524/Event Bridge One), contra-assinatura Ed25519 da
+   Cyber ou `cyberOpinion` idêntico ao parecer pinado (approvers
+   strings não bastam), executor nominal, atestado estrito com vínculo
+   completo e validade obrigatória, reserva atômica do nonce antes de
+   qualquer efeito (inclusive passo Dashboard).
+3. **Rollback** — snapshot (deploy ID/SHA/fonte/autoDeploy/credencial
+   anterior) obrigatório antes de mutação; leitura falha após efeito =
+   incerto sem nova mutação; restauração de autoDeploy com mesma
+   incerteza; deploy de recuperação só com autorização específica;
+   rollback integral só PASS com credencial verificada. Piloto de
+   credencial: nenhum PATCH repo/branch nem deploy.
+4. **Broker** — proveniência por workspace/consumidor/versão/custodiante
+   exatos, health MOCK nunca autoriza live, intent+nonce reservados
+   antes do POST, incerteza sem retry mutante, endpoint `env-vars`
+   removido da ferramenta (pode retornar valores; presença só por
+   recibo sanitizado do custodiante). Sem endpoint certificado:
+   nenhum rotate/revoke executado.
+5. **Evidência** — journal/âncora externa obrigatória no live
+   (`EVIDENCE_ANCHOR_DIR` sob custodiante independente, genesis só com
+   `EVIDENCE_GENESIS_DECISION_ID`), fail-closed se ausente, reserva
+   transacional de nonce sob lock, regressões de concorrência e perda
+   simultânea.
+
+Critérios de execução do piloto e ações humanas restantes são saída do
+próprio `credentials qualify-pilot`. B1 continua **não encerrado**:
+0/16 rebind, identidade nativa do piloto ainda não provada no painel,
+piloto sem autorização nominal, broker sem endpoint certificado.

@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { signAuthorization, signAttestation } from '../src/authorization.mjs';
+import { signAuthorization, signAttestation, countersignAuthorization } from '../src/authorization.mjs';
+import { createHash } from 'node:crypto';
 
 export const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'cli.mjs');
 export const PILOT_ID = 'srv-dbudrehsrm7s73eimq2g';
@@ -28,11 +29,11 @@ export async function startMock(options = {}) {
     service: {
       id: options.serviceId || PILOT_ID,
       name: options.serviceName || 'kaizen-krepair-r2-hml-preview',
-      type: 'web_service',
-      ownerId: 'tea-mock',
+      type: options.pilotExact ? 'static_site' : 'web_service',
+      ownerId: options.pilotExact ? 'tea-d8cu13jtqb8s739adr50' : 'tea-mock',
       repo: 'https://github.com/vkb-lab/kaizen-prisma',
-      branch: 'main',
-      autoDeployTrigger: 'commit',
+      branch: options.pilotExact ? 'mission/krepair-r2-media-scale-v1-hml-20261116' : 'main',
+      autoDeployTrigger: options.pilotExact ? 'off' : 'commit',
       serviceDetails: { url: null },
       ...(options.exposeCredential ? { gitCredentials: { login: options.exposeCredential } } : {}),
     },
@@ -44,7 +45,7 @@ export async function startMock(options = {}) {
     },
     credentialAccess: options.credentialAccess || ['vkb-lab/kaizen-prisma', 'kaizen-OS/kaizen-prisma'],
     deploys: [{
-      id: 'dep-old', status: 'live',
+      id: 'dep-old', status: options.noLiveDeploy ? 'deactivated' : 'live',
       commit: { id: 'abc123oldcommit', message: 'old' },
       createdAt: '2026-12-01T00:00:00Z',
     }],
@@ -167,6 +168,7 @@ export async function startMock(options = {}) {
           : options.brokerNewHealthAnonymous ? json(200, { ok: true }) : json(200, { ok: true, custody: 'mock-new', serviceId: BROKER_ID, consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' });
       }
       if (p === '/broker/rotate' && req.method === 'POST') {
+        if (options.rotateError500) return json(500, { message: 'mock: erro incerto no rotate' });
         state.brokerRotated = true;
         return json(200, options.rotateNoNewHealth ? { rotated: true } : { rotated: true, newHealthUrl: `${base}/broker/new-health` });
       }
@@ -191,7 +193,22 @@ export async function startMock(options = {}) {
   const gov = generateKeyPairSync('ed25519');
   const governancePrivateKeyPem = gov.privateKey.export({ type: 'pkcs8', format: 'pem' });
   const govPubPath = join(tmp, 'governance.pub.pem');
-  writeFileSync(govPubPath, gov.publicKey.export({ type: 'spki', format: 'pem' }));
+  const governancePublicKeyPem = gov.publicKey.export({ type: 'spki', format: 'pem' });
+  writeFileSync(govPubPath, governancePublicKeyPem);
+  const cyber = generateKeyPairSync('ed25519');
+  const cyberPrivateKeyPem = cyber.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const cyberPublicKeyPem = cyber.publicKey.export({ type: 'spki', format: 'pem' });
+  const trustRoot = {
+    governancePublicKey: governancePublicKeyPem,
+    cyberPublicKey: cyberPublicKeyPem,
+    cyberOpinion: { checkpointId: 7671830465, sha256: 'mock-cyber-opinion-hash' },
+    anchorCustodian: 'custodiante-mock',
+  };
+  const trustRootPath = join(tmp, 'trust-root.json');
+  const trustRootRaw = JSON.stringify(trustRoot, null, 2);
+  writeFileSync(trustRootPath, trustRootRaw);
+  const trustRootSha256 = createHash('sha256').update(trustRootRaw).digest('hex');
+  const evidenceAnchorDir = join(tmp, 'evidence-anchor');
 
   const authDir = join(tmp, 'authorizations'); const attDir = join(tmp, 'attestations');
   const { mkdirSync } = await import('node:fs');
@@ -199,7 +216,9 @@ export async function startMock(options = {}) {
   const approvers = ['governanca', 'cyber'];
   const writeJson = (dir, name, obj) => { const path = join(dir, name); writeFileSync(path, JSON.stringify(obj, null, 2)); return path; };
   const binding = { workspaceId: 'tea-mock', identity: { appId: 999, installationId: 4242, accountLogin: 'kaizen-OS' } };
-  const auth = (name, payload) => writeJson(authDir, name, signAuthorization({ approvers, expiresAt: in2h(), ...binding, ...payload }, governancePrivateKeyPem));
+  const auth = (name, payload) => writeJson(authDir, name, countersignAuthorization(
+    signAuthorization({ approvers, expiresAt: in2h(), executor: 'agencia-k-transition', recovery: { deploy: true }, cyberOpinion: { checkpointId: 7671830465, sha256: 'mock-cyber-opinion-hash' }, ...binding, ...payload }, governancePrivateKeyPem),
+    cyberPrivateKeyPem, { checkpointId: 7671830465 }));
   auth('rebind-pilot-kaizen.json', {
     decisionId: 'MOCK-DEC-1', action: 'rebind', serviceId: PILOT_ID,
     from: { repo: 'https://github.com/vkb-lab/kaizen-prisma', branch: 'main' },
@@ -218,12 +237,21 @@ export async function startMock(options = {}) {
     to: { repo: 'https://github.com/kaizen-OS/kaizen-prisma', branch: 'main', gitCredentials: 'kaizen-OS', sha: 'def456newcommit' },
     deploy: false, revoke: false,
   });
-  auth('broker-rotate.json', { decisionId: 'MOCK-DEC-4', action: 'broker-rotate', serviceId: BROKER_ID, from: { credential: 'render-api-key-current' }, to: { credential: 'render-api-key-substitute' }, substitute: { consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' }, deploy: false, revoke: false });
-  auth('broker-revoke.json', { decisionId: 'MOCK-DEC-5', action: 'broker-revoke', serviceId: BROKER_ID, from: { credential: 'render-api-key-current' }, to: { credential: 'render-api-key-revoked' }, substitute: { consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' }, deploy: false, revoke: true });
+  auth('broker-rotate.json', { decisionId: 'MOCK-DEC-4', action: 'broker-rotate', serviceId: BROKER_ID, from: { credential: 'render-api-key-current' }, to: { credential: 'render-api-key-substitute' }, substitute: { workspaceId: 'tea-mock', consumer: 'kaizen-ci-broker', consumerServiceId: BROKER_ID, version: 'render-api-key-substitute', custodian: 'custodiante-mock', repoFullName: 'vkb-lab/kaizen-prisma', repoId: 12345 }, deploy: false, revoke: false });
+  auth('broker-revoke.json', { decisionId: 'MOCK-DEC-5', action: 'broker-revoke', serviceId: BROKER_ID, from: { credential: 'render-api-key-current' }, to: { credential: 'render-api-key-revoked' }, substitute: { workspaceId: 'tea-mock', consumer: 'kaizen-ci-broker', consumerServiceId: BROKER_ID, version: 'render-api-key-substitute', custodian: 'custodiante-mock', repoFullName: 'vkb-lab/kaizen-prisma', repoId: 12345 }, deploy: false, revoke: true });
 
   const att = (name, payload) => writeJson(attDir, name, signAttestation({ actor: 'operador-dashboard-mock', at: new Date().toISOString(), expiresAt: in2h(), step: 'Dashboard > Settings do serviço > atualizar Git credentials', ...payload }, governancePrivateKeyPem));
-  att('pilot-to-kaizen.json', { serviceId: PILOT_ID, fromCredential: 'vkb-lab', toCredential: 'kaizen-OS' });
-  att('pilot-to-vkb.json', { serviceId: PILOT_ID, fromCredential: 'kaizen-OS', toCredential: 'vkb-lab' });
+  const bindingAtt = (over) => ({
+    decisionId: 'MOCK-DEC-ATT', workspaceId: 'tea-mock', serviceId: PILOT_ID,
+    repoId: 12345, repoFullName: 'kaizen-OS/kaizen-prisma', branch: 'main',
+    credentialId: 'cred-kaizen-1', installationId: 777000,
+    providerAccountId: 555, providerAccountLogin: 'kaizen-OS', providerAccountType: 'Organization',
+    repositorySelection: 'selected', repoIncluded: true, repoAccess: 'read',
+    previousCredentialId: 'cred-vkb-1', recoveryControl: true, ...over,
+  });
+  att('pilot-to-kaizen.json', { ...bindingAtt({}), fromCredential: 'vkb-lab', toCredential: 'kaizen-OS' });
+  att('pilot-to-vkb.json', { ...bindingAtt({ repoFullName: 'vkb-lab/kaizen-prisma', credentialId: 'cred-vkb-1', previousCredentialId: 'cred-kaizen-1', providerAccountLogin: 'vkb-lab', providerAccountId: 556, installationId: 136626272 }), fromCredential: 'kaizen-OS', toCredential: 'vkb-lab' });
+  att('pilot-binding.json', { ...bindingAtt({ workspaceId: 'tea-d8cu13jtqb8s739adr50', repoFullName: 'vkb-lab/kaizen-prisma', branch: 'mission/krepair-r2-media-scale-v1-hml-20261116', providerAccountLogin: 'identidade-independente-mock', providerAccountType: 'User', providerAccountId: 777, credentialId: 'cred-independente-1', installationId: 888000 }), fromCredential: 'vkb-lab', toCredential: 'identidade-independente-mock' });
   att('broker-substitute.json', { serviceId: BROKER_ID, fromCredential: 'render-api-key-current', toCredential: 'render-api-key-substitute', actor: 'custodiante-mock', step: 'rotação assistida da chave', ...{ consumer: 'kaizen-ci-broker', version: 'render-api-key-substitute', custodian: 'custodiante-mock' } });
   att('broker-revoked.json', { serviceId: BROKER_ID, fromCredential: 'render-api-key-current', toCredential: 'render-api-key-revoked', actor: 'custodiante-mock', step: 'revogação assistida da chave antiga' });
 
@@ -238,6 +266,10 @@ export async function startMock(options = {}) {
     GITHUB_INSTALLATION_ID: '4242',
     GITHUB_IDENTITY_TYPE: 'github-app-installation',
     GOVERNANCE_PUBLIC_KEY_PATH: govPubPath,
+    TRUST_ROOT_PATH: trustRootPath,
+    TRUST_ROOT_SHA256: trustRootSha256,
+    EVIDENCE_ANCHOR_DIR: evidenceAnchorDir,
+    EVIDENCE_GENESIS_DECISION_ID: 'MOCK-GENESIS-1',
     AUTHORIZATION_DIR: authDir,
     ATTESTATION_DIR: attDir,
     RENDER_GITHUB_APP_JWT: 'mock-render-app-jwt',
@@ -251,7 +283,7 @@ export async function startMock(options = {}) {
   delete env.BROKER_SUBSTITUTE_GITHUB_TOKEN;
 
   return {
-    state, base, env, authDir, attDir, governancePrivateKeyPem,
+    state, base, env, authDir, attDir, governancePrivateKeyPem, cyberPrivateKeyPem, trustRootPath, trustRootSha256, evidenceAnchorDir,
     signAuthorization: (payload) => signAuthorization({ approvers, expiresAt: in2h(), ...payload }, governancePrivateKeyPem),
     signAttestation: (payload) => signAttestation({ actor: 'operador-dashboard-mock', at: new Date().toISOString(), expiresAt: in2h(), ...payload }, governancePrivateKeyPem),
     writeJson,

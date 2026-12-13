@@ -1,11 +1,12 @@
 import { RenderClient, normalizeRepo, DEPLOY_SUCCESS, DEPLOY_FAILURE } from './render.mjs';
 import { parseGitHubRepoUrl } from './github.mjs';
 import { assertAutomationIdentity, proveIdentity, assertExpectedOwner } from './identity.mjs';
-import { appendReceipt, readReceipts } from './receipt.mjs';
+import { appendReceipt, readReceipts, reserveIntent } from './receipt.mjs';
 import { sleep } from './http.mjs';
 import { assertAllowlisted, loadAlvos16 } from './alvos.mjs';
-import { findAttestation, loadArtifacts, loadPublicKey, requireAuthorization } from './authorization.mjs';
-import { checkRenderAppInstallation, CREDENTIALS_LIMIT } from './git-credentials.mjs';
+import { findAttestation, loadArtifacts, loadPublicKey, loadTrustRoot, evidenceOpts, requireAuthorization } from './authorization.mjs';
+import { checkRenderAppInstallation, CREDENTIALS_LIMIT, PILOT } from './git-credentials.mjs';
+import { validateNativeIdentity } from './identity.mjs';
 
 // rebind: UM serviço por vez, somente da allowlist dos 16.
 // Dry-run mostra o plano. Live exige, nesta ordem: confirmação digitada,
@@ -36,7 +37,16 @@ export async function pollDeploy(render, serviceId, deployId, { timeoutMs, pollM
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() <= deadline) {
-    const deploys = await render.listDeploys(serviceId, 10);
+    let deploys;
+    try {
+      deploys = await render.listDeploys(serviceId, 10);
+    } catch (err) {
+      // Falha de leitura após efeito não prova ausência de efeito (#3).
+      steps.push({ step: 'deploy', ok: false, deployId, error: err.message });
+      const u = new Error(`UNCERTAIN: leitura de deploys falhou após criar deploy ${deployId} (${err.message}); efeito indeterminado — STOP sem nova mutação, reconciliar por ID/SHA`);
+      u.code = 'UNCERTAIN_EFFECT'; u.deployId = deployId;
+      throw u;
+    }
     last = deploys.find((d) => d.id === deployId) || null;
     if (last && DEPLOY_SUCCESS.has(last.status)) {
       if (expectedCommit && last.commitId !== expectedCommit) {
@@ -213,10 +223,12 @@ export async function runRebind({
   // Autorização independente vinculada a workspace+serviço+identidade+
   // escopo+SHA+validade, consumo único (nonce). --confirm do executor
   // é só reconhecimento digitado; nunca substitui esta autorização.
-  const publicKeyPem = loadPublicKey(cfg);
+  const trustRoot = loadTrustRoot(cfg);
+  const publicKeyPem = trustRoot?.governancePublicKey || loadPublicKey(cfg);
   const authorization = requireAuthorization({
     artifacts: loadArtifacts({ path: authorizationPath || cfg.authorizationPath, dir: cfg.authorizationDir }),
-    publicKeyPem, receiptPath, action: 'rebind', serviceId: current.id,
+    publicKeyPem, receiptPath, trustRoot, requireTrustRoot: true, executor: cfg.executorId,
+    action: 'rebind', serviceId: current.id,
     workspaceId: current.ownerId, identity: identityProof, sha: expectedCommit,
     from: { repo: previous.repo, branch: previous.branch },
     to: { repo, branch, gitCredentials: targetCredential, sha: expectedCommit },
@@ -231,30 +243,36 @@ export async function runRebind({
   const lastOk = [...priorReceipts].reverse().find((r) => r.serviceId === current.id && r.result === 'ok' && r.credentialProof?.targetCredential);
   const currentCredential = current.gitCredential?.exposed ? current.gitCredential.value
     : (lastOk?.credentialProof.targetCredential || entry.gitCredentialsAtual);
-  const credentialSwapRequired = targetCredential !== currentCredential;
+  const targetCredentialId = authorization.to?.credentialId || null;
+  const currentCredentialId = current.gitCredential?.exposed ? current.gitCredential.value
+    : (lastOk?.credentialProof?.attestation?.credentialId || null);
+  // Nome de org igual NÃO dispensa prova (#1): troca é por credentialId.
+  const credentialSwapRequired = targetCredential !== currentCredential
+    || Boolean(targetCredentialId && currentCredentialId && targetCredentialId !== currentCredentialId);
   let credentialProof = { required: credentialSwapRequired, currentCredential, targetCredential, kind: 'not-required' };
   const attestations = loadArtifacts({ path: attestationPath || cfg.attestationPath, dir: cfg.attestationDir });
   if (credentialSwapRequired) {
     const renderAppCheck = await checkRenderAppInstallation({
       cfg, http, alvos: allowlist, org: targetCredential, repoFullName: `${parsedTarget.owner}/${parsedTarget.repo}`,
     });
-    const found = findAttestation({ attestations, publicKeyPem, serviceId: current.id, toCredential: targetCredential });
+    const found = findAttestation({
+      attestations, publicKeyPem, serviceId: current.id, toCredential: targetCredential,
+      strict: { workspaceId: current.ownerId, serviceId: current.id, repoFullName: `${parsedTarget.owner}/${parsedTarget.repo}`, branch },
+    });
+    const nativeIdentity = found.summary ? validateNativeIdentity(found.summary, { allowLogin: targetCredential === entry.gitCredentialsAtual ? targetCredential : null }) : { ok: false, errors: ['sem atestado estrito'] };
     const exposedContradicts = current.gitCredential?.exposed && current.gitCredential.value !== targetCredential;
     credentialProof = {
       required: true, currentCredential, targetCredential,
       kind: current.gitCredential?.exposed ? 'api-field' : 'indirect',
       apiField: current.gitCredential, renderAppCheck,
-      attestation: found.summary || null,
+      attestation: found.summary || null, nativeIdentity,
       newIdentityRepoAccess: true, limit: CREDENTIALS_LIMIT,
     };
     if (exposedContradicts) {
       throw new Error(`CREDENTIALS_STOP: API expõe credencial atual "${current.gitCredential.value}" ≠ alvo "${targetCredential}"; PATCH não troca credencial. Execute o passo Dashboard e ateste. Nada foi alterado.`);
     }
-    if (!found.summary) {
-      throw new Error(`CREDENTIALS_STOP: troca de Git Credentials (${currentCredential} -> ${targetCredential}) sem atestado assinado do passo Dashboard (quem/quando). ${found.errors.join('; ')}. Nada foi alterado. ${CREDENTIALS_LIMIT}`);
-    }
-    if (!renderAppCheck.includesRepo) {
-      throw new Error(`CREDENTIALS_STOP: Render GitHub App não comprovada na org ${targetCredential} incluindo ${parsedTarget.owner}/${parsedTarget.repo} (${renderAppCheck.status}: ${renderAppCheck.note}). Nada foi alterado.`);
+    if (!found.summary || !nativeIdentity.ok) {
+      throw new Error(`CREDENTIALS_STOP: troca de Git Credentials (${currentCredential} -> ${targetCredential}) sem atestado ESTRITO do painel/identidade nativa válida. ${(found.errors || []).join('; ')} ${nativeIdentity.errors.join('; ')}. Baseline/JWT/app própria não provam binding. Nada foi alterado. ${CREDENTIALS_LIMIT}`);
     }
     steps.push({ step: 'git-credentials-proof', ok: true, from: currentCredential, to: targetCredential, attestation: found.summary, renderApp: renderAppCheck.status });
   }
@@ -265,8 +283,15 @@ export async function runRebind({
   let uncertain = null;
   // SHA atualmente live (para rollback fixado, nunca branch latest).
   const priorDeploys = await render.listDeploys(current.id, 10).catch(() => []);
-  const previousCommit = priorDeploys.find((d) => d.status === 'live')?.commitId || null;
-  steps.push({ step: 'capture-previous-commit', ok: Boolean(previousCommit), previousCommit });
+  const previousDeploy = priorDeploys.find((d) => d.status === 'live') || null;
+  const previousCommit = previousDeploy?.commitId || null;
+  const previousDeployId = previousDeploy?.id || null;
+  steps.push({ step: 'capture-previous-commit', ok: Boolean(previousCommit && previousDeployId), previousCommit, previousDeployId });
+  // Snapshot obrigatório ANTES de qualquer mutação que possa afetar
+  // deploy (#3): sem SHA/deploy ID anterior, nenhuma escrita.
+  if (!previousCommit || !previousDeployId) {
+    throw new Error('STOP: snapshot anterior incompleto (deploy ID/SHA live ausentes); ação mutante recusada antes de qualquer escrita.');
+  }
 
   const rollback = async (reason) => {
     steps.push({ step: 'STOP', ok: false, reason });
@@ -288,8 +313,9 @@ export async function runRebind({
       };
     }
     if (!patched) {
-      steps.push({ step: 'rollback', ok: true, note: 'nada havia sido alterado' });
-      return { rolledBack: true, verified: true, credentialRollback };
+      const verified = credentialRollback.verified;
+      steps.push({ step: 'rollback', ok: verified, note: 'nada havia sido alterado na fonte' });
+      return { rolledBack: true, verified, credentialRollback };
     }
     try {
       patched = true; // já estava; manter antes do PATCH de retorno
@@ -301,12 +327,18 @@ export async function runRebind({
       }
       steps.push({ step: 'rollback', ok: true, restored: previous, credentialRollback });
       if (deployWentLive) {
-        if (!previousCommit) throw new Error('rollback de deploy sem SHA anterior capturado: não deployar branch latest');
+        // Deploy de recuperação exige autorização específica (#3): sem
+        // recovery.deploy no artefato, nenhum deploy implícito.
+        if (authorization.recovery?.deploy !== true) {
+          steps.push({ step: 'rollback-deploy', ok: false, note: 'sem autorização específica de recuperação; deploy de rollback NÃO criado' });
+          return { rolledBack: true, verified: false, credentialRollback, recoveryDeployAuthorized: false };
+        }
         const dep = await render.createDeploy(current.id, { clearCache: 'do_not_clear', commitId: previousCommit });
         await pollDeploy(render, current.id, dep.id, { timeoutMs, pollMs, steps, expectedCommit: previousCommit });
         steps.push({ step: 'rollback-deploy', ok: true, deployId: dep.id, commitId: previousCommit });
       }
-      return { rolledBack: true, verified: true, credentialRollback };
+      // Integral só PASS com credencial também verificada (#3).
+      return { rolledBack: true, verified: credentialRollback.verified, credentialRollback };
     } catch (err) {
       steps.push({ step: 'rollback', ok: false, error: err.message, credentialRollback });
       return { rolledBack: false, verified: false, error: err.message, credentialRollback };
@@ -315,10 +347,11 @@ export async function runRebind({
 
   // Estado anterior DURÁVEL antes da primeira escrita (recibo intent
   // com fsync+âncora; consome o nonce — uso único mesmo se cair aqui).
-  appendReceipt(receiptPath, {
+  reserveIntent(receiptPath, {
     command: 'rebind', result: 'intent', serviceId: current.id, serviceName,
-    previous, previousCommit, target, expectedCommit, authorization, identityProof, credentialProof,
-  }, env);
+    previous, previousCommit, previousDeployId, target, expectedCommit, authorization, identityProof, credentialProof,
+    snapshot: { ...previous, previousCommit, previousDeployId, credentialId: currentCredentialId },
+  }, env, { ...evidenceOpts(cfg), reserveNonce: authorization.nonce });
   steps.push({ step: 'intent-recorded', ok: true, previousCommit });
 
   try {
@@ -378,7 +411,18 @@ export async function runRebind({
     if (patched && !keepAutoDeploy && !leaveAutoDeployOff
         && previous.autoDeployTrigger && previous.autoDeployTrigger !== 'off') {
       const restored = { repo, branch, autoDeployTrigger: previous.autoDeployTrigger };
-      await render.patchServiceGit(current.id, restored);
+      try {
+        await render.patchServiceGit(current.id, restored);
+      } catch (err) {
+        const reconciled = await render.getService(current.id).catch(() => null);
+        if (!reconciled || sameGitState(reconciled, restored).length !== 0) {
+          uncertain = `restauração de autoDeploy com erro (${err.message}) e estado indeterminado`;
+          const u = new Error(`UNCERTAIN: ${uncertain}; STOP sem nova mutação, reconciliar por ID/SHA`);
+          u.code = 'UNCERTAIN_EFFECT';
+          throw u;
+        }
+        steps.push({ step: 'restore-autodeploy', ok: true, reconciled: true });
+      }
       await readbackWithRetry(render, current.id, restored, { pollMs, steps, step: 'restore-autodeploy-readback' });
       steps.push({ step: 'restore-autodeploy', ok: true, autoDeployTrigger: previous.autoDeployTrigger });
     }
@@ -388,7 +432,7 @@ export async function runRebind({
       previous, target, authorization, identityProof, credentialProof,
       deploy: deployResult ? { id: deployResult.id, status: deployResult.status, commitId: deployResult.commitId, expectedCommit } : null,
       healthUrl: effectiveHealthUrl || null, steps,
-    }, env);
+    }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true });
     return {
       command: 'rebind', mode: 'live', result: 'ok',
       serviceId: current.id, serviceName, previous, target,
@@ -403,7 +447,7 @@ export async function runRebind({
       serviceId: current.id, serviceName, previous, target,
       authorization, identityProof, credentialProof,
       error: err.message, rollback: rb, steps,
-    }, env);
+    }, env, { ...evidenceOpts(cfg), requireExternalAnchor: true });
     const failure = new Error(`STOP: ${err.message} | ${rb.uncertain ? 'efeito INCERTO, nenhuma nova mutação feita — reconciliar e pedir autorização de recuperação' : `rollback ${rb.verified ? 'verificado (estado anterior restaurado)' : 'NÃO verificado — intervenção humana necessária'}`}${rb.credentialRollback?.required && !rb.credentialRollback.verified ? ' | credencial anterior NÃO verificada (passo Dashboard assistido pendente)' : ''}`);
     failure.result = {
       command: 'rebind', mode: 'live', result: rb.uncertain ? 'uncertain' : rb.verified ? 'rolled-back' : 'rollback-unverified',

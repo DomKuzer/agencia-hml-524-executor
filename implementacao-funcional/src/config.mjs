@@ -57,6 +57,16 @@ export function envConfig(env = process.env) {
     attestationDir: env.ATTESTATION_DIR || '',
     governancePublicKey: env.GOVERNANCE_PUBLIC_KEY || '',
     governancePublicKeyPath: env.GOVERNANCE_PUBLIC_KEY_PATH || '',
+    // Raiz de confiança fixada fora do executor (VKB/Cyber convergência
+    // #2): arquivo do custodiante + fingerprint SHA-256 publicado em
+    // checkpoint imutável da PR #524 (Event Bridge One). Sem pin, sem live.
+    trustRootPath: env.TRUST_ROOT_PATH || '',
+    trustRootSha256: env.TRUST_ROOT_SHA256 || '',
+    // Journal/âncora externa sob custodiante independente (#5): diretório
+    // separado do recibo; genesis só com decisão autorizada registrada.
+    evidenceAnchorDir: env.EVIDENCE_ANCHOR_DIR || '',
+    evidenceGenesisDecisionId: env.EVIDENCE_GENESIS_DECISION_ID || '',
+    executorId: env.EXECUTOR_ID || 'agencia-k-transition',
     githubRepositoryIds: (env.GITHUB_REPOSITORY_IDS || '').split(',').map((x) => x.trim()).filter(Boolean).map(Number),
     expectedOwnerId: env.EXPECTED_OWNER_ID || env.RENDER_OWNER_ID || '',
     substituteRenderApiKey: env.BROKER_SUBSTITUTE_RENDER_API_KEY || '',
