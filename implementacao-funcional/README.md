@@ -240,3 +240,36 @@ Critérios de execução do piloto e ações humanas restantes são saída do
 próprio `credentials qualify-pilot`. B1 continua **não encerrado**:
 0/16 rebind, identidade nativa do piloto ainda não provada no painel,
 piloto sem autorização nominal, broker sem endpoint certificado.
+
+## Delta 7672460257 — autorização concluída e testada sem Render (14/12/2026)
+
+Disposição VKB 7697106557: compatibilidade GitHub Read + seletor
+exclusivo da fixture = PASS documental com limitação; custódia
+independente = BLOCKED BY CURRENT RESOURCES. Não conectar Git na
+Agência, não alterar MFA/recuperação, não repetir seletor, nenhuma
+ação adicional da Luciana. B1 PARTIAL (0/5, 0/16); U2 real/B2–B4 NO-GO.
+
+Entrega nos repos próprios da Agência (`src/authorization-binding.mjs`,
+regressões `tests/delta-7672460257.test.mjs`):
+
+- **Manifesto SHA-256** do pacote com verificação de conjunto exato
+  (`manifest verify`): arquivo adulterado, extra ou ausente reprova.
+- **Vínculo executável** num único `bindingHash`: decisão, identidade
+  (appId/installationId/accountLogin), SHA alvo, digest do snapshot
+  anterior (deployId/commitId/repo/branch/autoDeploy/credencial
+  anterior), executor nominal, nonce, `manifestSha256` e fingerprint
+  da raiz de confiança pinada. A autorização assinada agora também é
+  recusada se `snapshotSha256`/`manifestSha256` divergirem do artefato.
+- **Raiz/journal/reserva independentes**: `authorize binding-reserve`
+  verifica Governança + contra-assinatura Cyber contra a raiz pinada
+  fora do executor e reserva nonce+intent transacionalmente no
+  journal externo do custodiante (`EVIDENCE_ANCHOR_DIR`, genesis
+  autorizado), antes de qualquer efeito; replay recusado; cadeia e
+  âncora verificadas após a reserva. Tudo offline — nenhum Render
+  tocado, nenhum live autorizado (`liveAuthorized: false`).
+
+```bash
+./bin/agencia-k-transition manifest verify
+./bin/agencia-k-transition authorize binding-reserve \
+  --artifact autorizacao.json --snapshot snapshot.json --receipt recibos.jsonl
+```

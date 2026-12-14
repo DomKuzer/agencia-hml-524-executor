@@ -14,6 +14,9 @@ import { runCredentials, qualify16, runQualifyPilot } from './git-credentials.mj
 import { loadAlvos16 } from './alvos.mjs';
 import { signAuthorization, countersignAuthorization, verifyAuthorization, loadPublicKey, loadTrustRoot, pemFromEnvValue } from './authorization.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { reserveAuthorizationBinding, verifyManifest, manifestFileSha256 } from './authorization-binding.mjs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const HELP = `agencia-k-transition — transição Git Render (dry-run por padrão)
 
@@ -60,6 +63,13 @@ Comandos:
       deploy, revoke, approvers, expiresAt.
   authorize verify --artifact arq.json
       Verifica assinatura/validade/approvers com GOVERNANCE_PUBLIC_KEY(_PATH).
+  authorize binding-reserve --artifact arq.json --snapshot arq.json
+      Delta 7672460257, OFFLINE (sem Render): verifica autorização
+      Governança+Cyber (raiz pinada) vinculada a decisão/identidade/
+      SHA/snapshot/executor/nonce/manifesto e reserva o nonce no
+      journal externo independente. Não autoriza live.
+  manifest verify
+      Verifica MANIFESTO.sha256 do pacote (conjunto exato, sem adulteração).
 
   receipt [--file arquivo.jsonl] [--verify] [--tail N]
       Mostra/verifica a cadeia de hashes do recibo JSONL append-only.
@@ -239,8 +249,33 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         console.log(JSON.stringify({ artifact: { decisionId: artifact.decisionId, action: artifact.action, serviceId: artifact.serviceId, expiresAt: artifact.expiresAt }, ...v }, null, 2));
         return v.ok ? 0 : 1;
       }
-      console.error('Uso: authorize sign|verify');
+      if (sub === 'binding-reserve') {
+        if (!args.artifact || !args.snapshot) { console.error('Uso: authorize binding-reserve --artifact arq.json --snapshot arq.json'); return 2; }
+        const artifact = JSON.parse(readFileSync(args.artifact, 'utf8'));
+        const snapshot = JSON.parse(readFileSync(args.snapshot, 'utf8'));
+        const pkgRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+        const manifestSha256 = typeof args.manifest === 'string' ? args.manifest : manifestFileSha256(pkgRoot);
+        const result = reserveAuthorizationBinding({
+          artifact, governancePublicKey: loadPublicKey(cfg), trustRoot: loadTrustRoot(cfg),
+          snapshot, manifestSha256, receiptPath,
+          journalDir: cfg.evidenceAnchorDir, genesisDecisionId: cfg.evidenceGenesisDecisionId,
+          env, action: artifact.action, serviceId: artifact.serviceId,
+          workspaceId: artifact.workspaceId, identity: artifact.identity,
+          sha: artifact.to?.sha, executor: artifact.executor,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      console.error('Uso: authorize sign|verify|countersign|binding-reserve');
       return 2;
+    }
+
+    if (command === 'manifest') {
+      const pkgRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+      const text = readFileSync(`${pkgRoot}/MANIFESTO.sha256`, 'utf8');
+      const v = verifyManifest(pkgRoot, text);
+      console.log(JSON.stringify({ manifestSha256: manifestFileSha256(pkgRoot), ...v }, null, 2));
+      return v.ok ? 0 : 1;
     }
 
     if (command === 'receipt') {

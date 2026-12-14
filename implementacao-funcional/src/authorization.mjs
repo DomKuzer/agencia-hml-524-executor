@@ -107,7 +107,7 @@ export function verifyAuthorization(artifact, publicKeyPem, {
   action, serviceId, from = null, to = null, deploy = false, revoke = false,
   workspaceId = null, identity = null, sha = null, substitute = null,
   now = new Date(), receipts = [], trustRoot = null, executor = null,
-  requireRecovery = false,
+  requireRecovery = false, snapshotSha256 = null, manifestSha256 = null,
 } = {}) {
   const errors = [];
   if (!artifact) return { ok: false, errors: ['AUTHORIZATION_MISSING: nenhum artefato de autorização fornecido'] };
@@ -131,6 +131,8 @@ export function verifyAuthorization(artifact, publicKeyPem, {
       errors.push('AUTHORIZATION_IDENTITY: identidade do artefato (appId/installationId/accountLogin) ausente ou divergente da identidade provada');
     }
   }
+  if (snapshotSha256 && artifact.snapshotSha256 !== snapshotSha256) errors.push(`AUTHORIZATION_SNAPSHOT: snapshotSha256 ${artifact.snapshotSha256 || '(ausente)'} ≠ ${snapshotSha256} (delta 7672460257)`);
+  if (manifestSha256 && artifact.manifestSha256 !== manifestSha256) errors.push(`AUTHORIZATION_MANIFEST: manifestSha256 ${artifact.manifestSha256 || '(ausente)'} ≠ ${manifestSha256} (delta 7672460257)`);
   if (sha && artifact.to?.sha !== sha) errors.push(`AUTHORIZATION_SHA: to.sha ${artifact.to?.sha || '(ausente)'} ≠ SHA da branch alvo ${sha}`);
   if (substitute) {
     const as = artifact.substitute || {};
@@ -240,6 +242,7 @@ export function requireAuthorization({ artifacts, publicKeyPem, receiptPath, tru
         workspaceId: artifact.workspaceId || null, identity: artifact.identity || null,
         to: artifact.to || null, from: artifact.from || null, substitute: artifact.substitute || null,
         executor: artifact.executor || null, recovery: artifact.recovery || null,
+        snapshotSha256: artifact.snapshotSha256 || null, manifestSha256: artifact.manifestSha256 || null,
         cyberOpinion: artifact.cyberOpinion || null,
         cyberCountersigned: Boolean(artifact.cyberCountersignature),
         trustRootFingerprint: trustRoot?.fingerprint || null,
